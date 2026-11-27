@@ -1,0 +1,16 @@
+[package]
+name = "jouleon-fem2d"
+description = "Jouleon 2D finite-element field solver: geometry, meshing (pure Rust, no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jouleon-core = { workspace = true }
+spade = { version = "2.15", default-features = false }
+
+[dev-dependencies]
+# Randomized polygon tests. MIT OR Apache-2.0, same configuration as in jouleon-core.
+proptest = { version = "1.8", default-features = false, features = ["std"] }
