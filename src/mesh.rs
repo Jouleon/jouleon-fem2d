@@ -111,6 +111,127 @@ impl Mesh {
             .flat_map(|t| self.triangle_angles_deg(t))
             .fold(f64::INFINITY, f64::min)
     }
+
+    /// Longest triangle edge in m (the mesh size h used in a-priori error estimates).
+    pub fn max_edge_length(&self) -> f64 {
+        let mut h: f64 = 0.0;
+        for tri in &self.triangles {
+            for k in 0..3 {
+                let a = self.vertices[tri[k]];
+                let b = self.vertices[tri[(k + 1) % 3]];
+                h = h.max(((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt());
+            }
+        }
+        h
+    }
+
+    /// Indices (sorted, unique) of the vertices on the outer boundary of the meshed domain:
+    /// the end points of every edge that belongs to exactly one triangle. Edges on interior
+    /// region interfaces are shared by two triangles and are not included.
+    pub fn boundary_vertices(&self) -> Vec<usize> {
+        let mut edges: Vec<[usize; 2]> = Vec::with_capacity(3 * self.triangles.len());
+        for tri in &self.triangles {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                edges.push([a.min(b), a.max(b)]);
+            }
+        }
+        edges.sort_unstable();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < edges.len() {
+            let mut j = i + 1;
+            while j < edges.len() && edges[j] == edges[i] {
+                j += 1;
+            }
+            if j - i == 1 {
+                out.extend_from_slice(&edges[i]);
+            }
+            i = j;
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Uniform ("red") refinement: every triangle is split into four similar triangles by
+    /// its edge midpoints. The mesh size h halves, all angles are kept (so the minimum angle
+    /// and the mesh quality stay the same), region and material tags are inherited and every
+    /// segment edge is split into two segment edges. This is the refinement under which the
+    /// a-priori convergence orders of P1 elements are observed.
+    ///
+    /// Vertex numbering: the old vertices keep their indices; midpoints follow in the order of
+    /// the sorted edge list, so the result is deterministic.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a triangle index out of range, tag vectors of the
+    /// wrong length, or a segment edge that is not an edge of a triangle (only possible for a
+    /// mesh assembled by hand; [`mesh_geometry`] never produces one).
+    pub fn refine_uniform(&self) -> Result<Mesh> {
+        let nt = self.triangles.len();
+        if self.triangle_regions.len() != nt || self.triangle_materials.len() != nt {
+            return Err(Error::InvalidParameter(
+                "mesh tag vectors and triangle list differ in length".into(),
+            ));
+        }
+        if self
+            .triangles
+            .iter()
+            .flatten()
+            .any(|&i| i >= self.vertices.len())
+        {
+            return Err(Error::InvalidParameter(
+                "mesh triangle refers to a vertex index out of range".into(),
+            ));
+        }
+        let mut edges: Vec<[usize; 2]> = Vec::with_capacity(3 * self.triangles.len());
+        for tri in &self.triangles {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                edges.push([a.min(b), a.max(b)]);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let n0 = self.vertices.len();
+        let mut vertices = self.vertices.clone();
+        vertices.extend(edges.iter().map(|&[a, b]| {
+            let (p, q) = (self.vertices[a], self.vertices[b]);
+            Point2::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
+        }));
+        // `edges` is sorted and unique, so the midpoint of an edge is found by binary search.
+        let mid = |a: usize, b: usize| -> Result<usize> {
+            let e = [a.min(b), a.max(b)];
+            edges.binary_search(&e).map(|k| n0 + k).map_err(|_| {
+                Error::InvalidParameter(format!("segment edge {a}-{b} is not a triangle edge"))
+            })
+        };
+        let mut triangles = Vec::with_capacity(4 * self.triangles.len());
+        let mut triangle_regions = Vec::with_capacity(4 * self.triangles.len());
+        let mut triangle_materials = Vec::with_capacity(4 * self.triangles.len());
+        for (t, &[a, b, c]) in self.triangles.iter().enumerate() {
+            let (ab, bc, ca) = (mid(a, b)?, mid(b, c)?, mid(c, a)?);
+            // Same orientation as the parent (counter-clockwise).
+            for child in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                triangles.push(child);
+                triangle_regions.push(self.triangle_regions[t]);
+                triangle_materials.push(self.triangle_materials[t]);
+            }
+        }
+        let mut segment_edges = Vec::with_capacity(2 * self.segment_edges.len());
+        for &[a, b] in &self.segment_edges {
+            let m = mid(a, b)?;
+            segment_edges.push([a.min(m), a.max(m)]);
+            segment_edges.push([b.min(m), b.max(m)]);
+        }
+        segment_edges.sort_unstable();
+        Ok(Mesh {
+            vertices,
+            triangles,
+            triangle_regions,
+            triangle_materials,
+            segment_edges,
+        })
+    }
 }
 
 /// Meshes a geometry: CDT of all region polygons, quality refinement, region tagging.
