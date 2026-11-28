@@ -47,7 +47,18 @@ impl InductanceModel {
     ///
     /// Errors: meshing errors and errors of [`inductance_matrix`] / [`coil_dc_resistance`].
     pub fn solve(&self) -> Result<InductanceResult> {
+        self.solve_refined(0)
+    }
+
+    /// As [`InductanceModel::solve`], on the template mesh after `refinements` uniform
+    /// refinements with the circles re-sampled on the true curve
+    /// ([`super::refine_uniform_on_circles`]); 0 is the template mesh itself. Element size
+    /// h_template/2^refinements.
+    ///
+    /// Errors: as [`InductanceModel::solve`] and [`super::refine_uniform_on_circles`].
+    pub fn solve_refined(&self, refinements: u32) -> Result<InductanceResult> {
         let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.geometry, refinements)?;
         let matrix = inductance_matrix(&MagnetostaticProblem {
             mesh: &mesh,
             mu_r: &self.mu_r,
