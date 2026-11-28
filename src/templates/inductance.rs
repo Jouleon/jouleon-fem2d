@@ -2,8 +2,8 @@
 
 use jouleon_core::Result;
 
-use super::{annulus, circle_segments, disk, increasing, mesh_options, positive};
-use crate::geometry::{Geometry, MaterialId, ModelKind, RegionId};
+use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
+use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, RegionId};
 use crate::magnetostatics::{
     coil_dc_resistance, inductance_matrix, Coil, CoilPart, InductanceMatrix, MagnetostaticProblem,
 };
@@ -25,6 +25,10 @@ pub struct InductanceModel {
     pub dirichlet: Vec<RegionId>,
     /// Mesh options of the template at the requested fineness.
     pub mesh_options: MeshOptions,
+    /// Physical circles of the geometry as (centre in m, radius in m): the mesh vertices on
+    /// their polygons are moved onto the true circles ([`super::refine_uniform_on_circles`]).
+    /// Empty for a template without curved boundaries.
+    pub circles: Vec<(Point2, f64)>,
     /// Physical model depth in m when the template has one (e.g. the core height of a toroid);
     /// `None` for a per-unit-length model (cables, busbars).
     pub length_z: Option<f64>,
@@ -52,13 +56,14 @@ impl InductanceModel {
 
     /// As [`InductanceModel::solve`], on the template mesh after `refinements` uniform
     /// refinements with the circles re-sampled on the true curve
-    /// ([`super::refine_uniform_on_circles`]); 0 is the template mesh itself. Element size
+    /// ([`super::refine_uniform_on_circles`] with [`InductanceModel::circles`]); 0 is the template
+    /// mesh itself (its chord Steiner points snapped onto the circles). Element size
     /// h_template/2^refinements.
     ///
     /// Errors: as [`InductanceModel::solve`] and [`super::refine_uniform_on_circles`].
     pub fn solve_refined(&self, refinements: u32) -> Result<InductanceResult> {
         let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
-        let mesh = super::refine_uniform_on_circles(&mesh, &self.geometry, refinements)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
         let matrix = inductance_matrix(&MagnetostaticProblem {
             mesh: &mesh,
             mu_r: &self.mu_r,
@@ -136,6 +141,7 @@ pub fn coax_inductance(
         }],
         dirichlet: vec![RegionId(2)],
         mesh_options: mesh_options(h),
+        circles: centred(&[r_inner, r_outer_inner, r_outer_outer]),
         length_z: None,
     })
 }
@@ -194,6 +200,7 @@ pub fn toroid_top_view(
         }],
         dirichlet: vec![RegionId(2)],
         mesh_options: mesh_options(h),
+        circles: centred(&[ri, r_core_inner, r_core_outer, ro]),
         length_z: Some(height),
     })
 }
@@ -279,6 +286,27 @@ mod tests {
             .solve()
             .unwrap();
         assert!((r2x.matrix.l[0][0] / r.matrix.l[0][0] / 4.0 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn toroid_with_winding_thinner_than_the_chord_sag_refines() {
+        // Regression (issue #72): a 40 µm winding layer at r = 10 mm with 32 circle segments
+        // (fineness 0.125): the chord sag 10 mm·(1 − cos(π/32)) = 48 µm exceeds the layer
+        // thickness. The former band heuristic assigned vertices to the wrong circle and
+        // refinement 1 failed with an inverted triangle. Closed form of the core part:
+        // L = μ0·μ_r·N²·h/(2π)·ln(r2/r1); the layers add ≈ (t/r)/(3·μ_r·ln(r2/r1)) = 1.9e-6
+        // relative, far below the tolerance.
+        let (r1, r2, h, n, mu_r) = (10e-3, 20e-3, 5e-3, 10.0, 1000.0);
+        let model = toroid_top_view(r1, r2, h, 0.04e-3, n, mu_r, 0.125).unwrap();
+        let l_core = MU_0 * mu_r * n * n * h / (2.0 * PI) * (r2 / r1).ln();
+        let rel: Vec<f64> = (0..2)
+            .map(|k| {
+                let r = model.solve_refined(k).unwrap();
+                r.matrix.l[0][0] * r.length_z.unwrap() / l_core - 1.0
+            })
+            .collect();
+        assert!(rel.iter().all(|e| e.abs() < 0.005), "rel errors {rel:?}");
+        assert!(rel[1].abs() < rel[0].abs(), "rel errors {rel:?}");
     }
 
     #[test]

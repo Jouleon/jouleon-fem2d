@@ -283,72 +283,137 @@ impl Mesh {
         })
     }
 
-    /// Moves every vertex of a segment edge that lies within `tol` (m) of one of the circles
-    /// (centre in m, radius in m, tolerance in m) radially onto that circle. Used once on a
-    /// fresh mesh so that the Steiner points the refinement inserted on the chords of a circle
-    /// polygon lie on the circle too; then [`Mesh::refine_uniform_on_circles`] keeps them there.
-    /// Choose `tol` slightly above the chord sag r·(1 − cos(π/n)) of the circle polygon and
-    /// below the distance to the nearest other constraint ring.
+    /// Moves the Steiner points that the mesher inserted on the chords of circle polygons
+    /// radially onto their circle (centre in m, radius in m). Used once on a fresh mesh;
+    /// [`Mesh::refine_uniform_on_circles`] then keeps every refined boundary vertex on its
+    /// circle, so a sampled circle converges to the true one.
     ///
-    /// Errors ([`Error::InvalidParameter`]): a radius not finite and > 0 m, a negative or
-    /// non-finite tolerance, a triangle inverted by the move.
-    pub fn snap_to_circles(&mut self, circles: &[(Point2, f64, f64)]) -> Result<()> {
-        if let Some(&(_, r, tol)) = circles
-            .iter()
-            .find(|(_, r, t)| !(*r > 0.0 && r.is_finite() && *t >= 0.0 && t.is_finite()))
-        {
-            return Err(Error::InvalidParameter(format!(
-                "circle radius must be finite and > 0 m and the tolerance >= 0 m, got {r} m, \
-                 {tol} m"
-            )));
+    /// A chord is found from the mesh topology, not from a distance band: a chain of segment
+    /// vertices, each with exactly two segment edges and none on a circle, joined by segment
+    /// edges to two end vertices `a`, `b` that both lie on circle k (relative tolerance 1e-9)
+    /// with ‖a − b‖ < r_k, and all chain vertices on the straight line a–b (within 1e-9·r_k).
+    /// Each chain vertex moves to circle k; if the end points lie on several circles the one
+    /// nearest to the chain is used. So closely spaced circles (spacing below the chord sag)
+    /// are kept apart, and a straight segment between two points of a circle that is not a
+    /// short chord (a diameter, a chain with a corner) is never bent. Vertices already on a
+    /// circle and all other vertices stay where they are.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a radius not finite and > 0 m, a centre not
+    /// finite, a segment edge out of range, a triangle inverted by the move.
+    pub fn snap_to_circles(&mut self, circles: &[(Point2, f64)]) -> Result<()> {
+        check_circles(circles)?;
+        if circles.is_empty() {
+            return Ok(());
         }
-        let mut seg = vec![false; self.vertices.len()];
+        let nv = self.vertices.len();
+        let mut nb: Vec<Vec<usize>> = vec![Vec::new(); nv];
         for &[a, b] in &self.segment_edges {
-            seg[a] = true;
-            seg[b] = true;
+            if a >= nv || b >= nv {
+                return Err(Error::InvalidParameter(format!(
+                    "segment edge {a}-{b} refers to a vertex index out of range"
+                )));
+            }
+            nb[a].push(b);
+            nb[b].push(a);
         }
-        for (v, _) in seg.iter().enumerate().filter(|(_, s)| **s) {
-            let p = self.vertices[v];
-            for &(c, r, tol) in circles {
-                let d = (p.x - c.x).hypot(p.y - c.y);
-                if (d - r).abs() <= tol && d > 0.0 {
-                    self.vertices[v] =
-                        Point2::new(c.x + (p.x - c.x) * r / d, c.y + (p.y - c.y) * r / d);
+        let on_any = |p: Point2| circles.iter().any(|&k| on_circle(p, k));
+        let mut visited = vec![false; nv];
+        let mut moves: Vec<(usize, Point2)> = Vec::new();
+        for v in 0..nv {
+            if visited[v] || nb[v].len() != 2 || on_any(self.vertices[v]) {
+                continue;
+            }
+            visited[v] = true;
+            let mut chain = vec![v];
+            let mut ends = [None; 2];
+            for (side, end) in ends.iter_mut().enumerate() {
+                let (mut prev, mut cur) = (v, nb[v][side]);
+                loop {
+                    if cur == v {
+                        // Closed ring of non-circle vertices: no circle chord.
+                        break;
+                    }
+                    if nb[cur].len() != 2 || on_any(self.vertices[cur]) {
+                        *end = Some(cur);
+                        break;
+                    }
+                    if !visited[cur] {
+                        visited[cur] = true;
+                        chain.push(cur);
+                    }
+                    let next = if nb[cur][0] == prev {
+                        nb[cur][1]
+                    } else {
+                        nb[cur][0]
+                    };
+                    (prev, cur) = (cur, next);
+                }
+                if end.is_none() {
                     break;
                 }
             }
-        }
-        for t in 0..self.triangles.len() {
-            if self.triangle_area(t) <= 0.0 {
-                return Err(Error::InvalidParameter(format!(
-                    "triangle {t} is inverted after snapping the boundary onto the circles"
-                )));
+            let (Some(a), Some(b)) = (ends[0], ends[1]) else {
+                continue;
+            };
+            let (pa, pb) = (self.vertices[a], self.vertices[b]);
+            let chord = dist(pa, pb);
+            let on_line = |p: Point2, r: f64| -> bool {
+                let cross = (pb.x - pa.x) * (p.y - pa.y) - (pb.y - pa.y) * (p.x - pa.x);
+                cross.abs() <= ON_CIRCLE_REL_TOL * r * chord
+            };
+            let gap = |k: (Point2, f64)| -> f64 {
+                chain
+                    .iter()
+                    .map(|&i| (dist(self.vertices[i], k.0) - k.1).abs())
+                    .fold(0.0, f64::max)
+            };
+            let best = circles
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    a != b
+                        && on_circle(pa, k)
+                        && on_circle(pb, k)
+                        && chord < k.1
+                        && chain.iter().all(|&i| on_line(self.vertices[i], k.1))
+                })
+                .min_by(|&k, &l| gap(k).total_cmp(&gap(l)));
+            if let Some(k) = best {
+                for &i in &chain {
+                    if let Some(q) = project(self.vertices[i], k) {
+                        moves.push((i, q));
+                    }
+                }
             }
+        }
+        for (i, q) in moves {
+            self.vertices[i] = q;
+        }
+        if let Some(t) = (0..self.triangles.len()).find(|&t| self.triangle_area(t) <= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "triangle {t} is inverted after snapping the boundary onto the circles"
+            )));
         }
         Ok(())
     }
 
     /// Uniform refinement ([`Mesh::refine_uniform`]) that keeps curved boundaries on their
-    /// true circles: the midpoint of a segment edge whose two end points lie on one of the
-    /// `circles` (centre in m, radius in m; relative distance tolerance 1e-9) is moved radially
-    /// onto that circle. Without this a refinement study converges to the polygon, not the
-    /// circle. The moved midpoint shifts by the chord sag ≈ h²/(8r), far less than the element
-    /// size, so no triangle is inverted for meshes with segments shorter than the radius.
+    /// true circles: the midpoint of a segment edge a–b whose two end points lie on circle k
+    /// (centre in m, radius in m; relative distance tolerance 1e-9) with ‖a − b‖ < r_k is
+    /// moved radially onto that circle (the nearest such circle if there are several).
+    /// Without this a refinement study converges to the polygon, not the circle. The moved
+    /// midpoint shifts by the chord sag ≈ h²/(8r), far less than the element size, so no
+    /// triangle is inverted for meshes with segments shorter than the radius. Call
+    /// [`Mesh::snap_to_circles`] once on the unrefined mesh so that its chord Steiner points
+    /// lie on the circles too.
     ///
     /// Errors: as [`Mesh::refine_uniform`]; [`Error::InvalidParameter`] when a triangle
     /// becomes inverted or degenerate by the projection, or a circle has a radius that is not
     /// finite and > 0 m.
     pub fn refine_uniform_on_circles(&self, circles: &[(Point2, f64)]) -> Result<Mesh> {
-        if let Some((_, r)) = circles.iter().find(|(_, r)| !(*r > 0.0 && r.is_finite())) {
-            return Err(Error::InvalidParameter(format!(
-                "circle radius must be finite and > 0 m, got {r}"
-            )));
-        }
+        check_circles(circles)?;
         let n0 = self.vertices.len();
         let mut fine = self.refine_uniform()?;
-        let on = |p: Point2, (c, r): (Point2, f64)| -> bool {
-            ((p.x - c.x).hypot(p.y - c.y) - r).abs() <= 1e-9 * r
-        };
         // Each new segment vertex m has two segment edges whose other ends are the parent edge.
         let mut parents: Vec<[usize; 2]> = vec![[usize::MAX; 2]; fine.vertices.len()];
         for &[a, b] in &fine.segment_edges {
@@ -366,14 +431,18 @@ impl Mesh {
             if b == usize::MAX {
                 continue;
             }
-            let (pa, pb) = (fine.vertices[a], fine.vertices[b]);
-            if let Some(&(c, r)) = circles.iter().find(|&&k| on(pa, k) && on(pb, k)) {
-                let p = fine.vertices[m];
-                let d = (p.x - c.x).hypot(p.y - c.y);
-                if d > 0.0 {
-                    fine.vertices[m] =
-                        Point2::new(c.x + (p.x - c.x) * r / d, c.y + (p.y - c.y) * r / d);
-                }
+            let (pa, pb, p) = (fine.vertices[a], fine.vertices[b], fine.vertices[m]);
+            let best = circles
+                .iter()
+                .copied()
+                .filter(|&k| on_circle(pa, k) && on_circle(pb, k) && dist(pa, pb) < k.1)
+                .min_by(|&k, &l| {
+                    (dist(p, k.0) - k.1)
+                        .abs()
+                        .total_cmp(&(dist(p, l.0) - l.1).abs())
+                });
+            if let Some(q) = best.and_then(|k| project(p, k)) {
+                fine.vertices[m] = q;
             }
         }
         for t in 0..fine.triangles.len() {
@@ -385,6 +454,38 @@ impl Mesh {
             }
         }
         Ok(fine)
+    }
+}
+
+/// Relative tolerance (dimensionless) for "a vertex lies on a circle": |‖p − c‖ − r| ≤ tol·r.
+const ON_CIRCLE_REL_TOL: f64 = 1e-9;
+
+fn dist(p: Point2, q: Point2) -> f64 {
+    (p.x - q.x).hypot(p.y - q.y)
+}
+
+fn on_circle(p: Point2, (c, r): (Point2, f64)) -> bool {
+    (dist(p, c) - r).abs() <= ON_CIRCLE_REL_TOL * r
+}
+
+/// Radial projection of `p` onto the circle (centre, radius in m); `None` at the centre.
+fn project(p: Point2, (c, r): (Point2, f64)) -> Option<Point2> {
+    let d = dist(p, c);
+    (d > 0.0).then(|| Point2::new(c.x + (p.x - c.x) * r / d, c.y + (p.y - c.y) * r / d))
+}
+
+/// Checks that every circle has a finite centre and a finite radius > 0 m.
+fn check_circles(circles: &[(Point2, f64)]) -> Result<()> {
+    match circles
+        .iter()
+        .find(|(c, r)| !(*r > 0.0 && r.is_finite() && c.x.is_finite() && c.y.is_finite()))
+    {
+        Some((c, r)) => Err(Error::InvalidParameter(format!(
+            "circle radius must be finite and > 0 m and the centre finite, got r = {r} m, \
+             centre ({}, {}) m",
+            c.x, c.y
+        ))),
+        None => Ok(()),
     }
 }
 

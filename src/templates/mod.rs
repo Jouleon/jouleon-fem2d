@@ -17,7 +17,7 @@
 
 use jouleon_core::{Error, Result};
 
-use crate::geometry::{Geometry, MaterialId, Point2, Polygon, Region, RegionId};
+use crate::geometry::{MaterialId, Point2, Polygon, Region, RegionId};
 use crate::mesh::{Mesh, MeshOptions};
 
 pub mod capacitance;
@@ -91,6 +91,12 @@ pub(crate) fn annulus(id: u32, material: u32, r_in: f64, r_out: f64, n: usize) -
     )
 }
 
+/// Circles around the origin with the given radii (m), as (centre, radius) for
+/// [`refine_uniform_on_circles`].
+pub(crate) fn centred(radii: &[f64]) -> Vec<(Point2, f64)> {
+    radii.iter().map(|&r| (Point2::new(0.0, 0.0), r)).collect()
+}
+
 /// Checks strictly increasing radii (m); `names` describe them for the error message.
 pub(crate) fn increasing(r: &[f64], names: &str) -> Result<()> {
     for (i, &v) in r.iter().enumerate() {
@@ -107,84 +113,21 @@ pub(crate) fn increasing(r: &[f64], names: &str) -> Result<()> {
 /// Largest number of triangles a uniformly refined template mesh may have.
 pub const MAX_REFINED_TRIANGLES: usize = 2_000_000;
 
-/// Polygons with at least this many vertices, all at the same distance from their centroid,
-/// are treated as sampled circles by [`refine_uniform_on_circles`].
-const MIN_CIRCLE_VERTICES: usize = 16;
-
-/// Relative tolerance (dimensionless) for "a vertex lies on a circle": |‖p − c‖/r − 1|.
-const ON_CIRCLE_REL_TOL: f64 = 1e-9;
-
-/// A circle of the geometry, sampled as a regular polygon.
-#[derive(Debug, Clone, Copy)]
-struct Circle {
-    /// Centre, m.
-    c: Point2,
-    /// Radius, m.
-    r: f64,
-    /// Number of polygon vertices (count).
-    n: usize,
-}
-
-impl Circle {
-    /// True if `p` lies in the band between the polygon's chords and the circle,
-    /// r·cos(π/n) ≤ ‖p − c‖ ≤ r (with the relative tolerance [`ON_CIRCLE_REL_TOL`]).
-    fn in_band(&self, p: Point2) -> bool {
-        let d = dist(p, self.c) / self.r;
-        let inner = (std::f64::consts::PI / self.n as f64).cos();
-        d >= inner * (1.0 - ON_CIRCLE_REL_TOL) && d <= 1.0 + ON_CIRCLE_REL_TOL
-    }
-}
-
-/// Circles of the geometry: every ring polygon (outer boundary or hole) with at least
-/// [`MIN_CIRCLE_VERTICES`] vertices that all have the same distance from the polygon's
-/// centroid (as [`Polygon::circle`] creates them).
-fn geometry_circles(g: &Geometry) -> Vec<Circle> {
-    let mut out = Vec::new();
-    for poly in g.regions.iter().flat_map(|r| r.rings()) {
-        let v = poly.vertices();
-        if v.len() < MIN_CIRCLE_VERTICES {
-            continue;
-        }
-        let n = v.len() as f64;
-        let c = Point2::new(
-            v.iter().map(|p| p.x).sum::<f64>() / n,
-            v.iter().map(|p| p.y).sum::<f64>() / n,
-        );
-        let r = dist(v[0], c);
-        if r > 0.0
-            && v.iter()
-                .all(|&p| (dist(p, c) / r - 1.0).abs() <= ON_CIRCLE_REL_TOL)
-        {
-            out.push(Circle { c, r, n: v.len() });
-        }
-    }
-    out
-}
-
-fn dist(p: Point2, q: Point2) -> f64 {
-    (p.x - q.x).hypot(p.y - q.y)
-}
-
-/// `refinements` uniform (red) refinements of `mesh` ([`Mesh::refine_uniform`], h halves
-/// each time) with the circles of `geometry` re-sampled on the true curve: after every
-/// refinement each vertex on a segment edge that lies in the band between a circle's polygon
-/// chords and the circle (r·cos(π/n) ≤ ‖p − c‖ ≤ r), together with at least two of its
-/// segment neighbours, is moved radially onto that circle. This covers the new edge midpoints
-/// and the points the mesher inserted on the chords. Circles are the ring polygons with at
-/// least 16 vertices at one distance from their centroid (as [`Polygon::circle`] creates
-/// them). An energy-type P1 quantity so converges to the value of the circular geometry at
-/// O(h²) (the error of an inscribed polygon with edge length h is O(h²) as well), not to the
-/// polygon of the coarse mesh. `refinements = 0` returns the mesh unchanged.
-///
-/// The move is at most the sagitta r·(1 − cos(π/n)) of the coarse polygon, far below the
-/// element size; a triangle that would lose its positive orientation is an error.
+/// The template mesh on its true circles: snaps the chord Steiner points of the fresh mesh
+/// onto the `circles` ([`Mesh::snap_to_circles`]), then applies `refinements` uniform (red)
+/// refinements ([`Mesh::refine_uniform_on_circles`], h halves each time) that move every new
+/// boundary midpoint onto its circle. This is the one refinement path of all templates; each
+/// template lists its physical circles (centre in m, radius in m) explicitly. An energy-type
+/// P1 quantity so converges to the value of the circular geometry at O(h²) (the error of an
+/// inscribed polygon with edge length h is O(h²) as well), not to the polygon of the coarse
+/// mesh. `refinements = 0` returns the snapped template mesh.
 ///
 /// Errors ([`Error::InvalidParameter`]): the refined mesh would exceed
-/// [`MAX_REFINED_TRIANGLES`] triangles, an inverted triangle after the move, errors of
-/// [`Mesh::refine_uniform`].
+/// [`MAX_REFINED_TRIANGLES`] triangles, an invalid circle, an inverted triangle after a move,
+/// errors of [`Mesh::refine_uniform`].
 pub fn refine_uniform_on_circles(
     mesh: &Mesh,
-    geometry: &Geometry,
+    circles: &[(Point2, f64)],
     refinements: u32,
 ) -> Result<Mesh> {
     let finest = (mesh.triangles.len() as f64) * 4f64.powi(refinements as i32);
@@ -195,43 +138,10 @@ pub fn refine_uniform_on_circles(
             mesh.triangles.len()
         )));
     }
-    let circles = geometry_circles(geometry);
     let mut m = mesh.clone();
+    m.snap_to_circles(circles)?;
     for _ in 0..refinements {
-        let mut fine = m.refine_uniform()?;
-        let nv = fine.vertices.len();
-        let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); nv];
-        for &[a, b] in &fine.segment_edges {
-            neighbours[a].push(b);
-            neighbours[b].push(a);
-        }
-        let mut moved = Vec::new();
-        for (i, nb) in neighbours.iter().enumerate() {
-            if nb.len() < 2 {
-                continue;
-            }
-            let p = fine.vertices[i];
-            let circle = circles.iter().find(|cl| {
-                cl.in_band(p) && nb.iter().filter(|&&j| cl.in_band(fine.vertices[j])).count() >= 2
-            });
-            if let Some(cl) = circle {
-                let d = dist(p, cl.c);
-                let s = cl.r / d;
-                moved.push((
-                    i,
-                    Point2::new(cl.c.x + (p.x - cl.c.x) * s, cl.c.y + (p.y - cl.c.y) * s),
-                ));
-            }
-        }
-        for (i, q) in moved {
-            fine.vertices[i] = q;
-        }
-        if let Some(t) = (0..fine.triangles.len()).find(|&t| fine.triangle_area(t) <= 0.0) {
-            return Err(Error::InvalidParameter(format!(
-                "triangle {t} is inverted after moving the boundary vertices onto the circles"
-            )));
-        }
-        m = fine;
+        m = m.refine_uniform_on_circles(circles)?;
     }
     Ok(m)
 }
@@ -239,35 +149,13 @@ pub fn refine_uniform_on_circles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::ModelKind;
+    use crate::geometry::{Geometry, ModelKind};
     use crate::mesh::mesh_geometry;
 
-    #[test]
-    fn circles_are_found_and_rectangles_are_not() {
-        let g = Geometry::new(
-            ModelKind::Planar { length_z: 1.0 },
-            vec![
-                annulus(0, 0, 1.0, 2.0, 64).unwrap(),
-                Region::new(
-                    RegionId(1),
-                    MaterialId(0),
-                    Polygon::rectangle(3.0, -1.0, 4.0, 1.0).unwrap(),
-                ),
-            ],
-        )
-        .unwrap();
-        let mut r: Vec<f64> = geometry_circles(&g).iter().map(|c| c.r).collect();
-        r.sort_by(f64::total_cmp);
-        assert_eq!(r.len(), 2);
-        assert!((r[0] - 1.0).abs() < 1e-12 && (r[1] - 2.0).abs() < 1e-12);
-    }
+    const O: Point2 = Point2 { x: 0.0, y: 0.0 };
 
-    #[test]
-    fn refined_boundary_vertices_lie_on_the_circles() {
-        // Annulus 1 m < r < 2 m with 32 segments next to a square: after two refinements every
-        // vertex on a segment edge lies on r = 1 m, r = 2 m (rel 1e-12) or on the square, the
-        // triangle count is 16 times the coarse one, and no triangle is inverted.
-        let g = Geometry::new(
+    fn annulus_and_square() -> Geometry {
+        Geometry::new(
             ModelKind::Planar { length_z: 1.0 },
             vec![
                 annulus(0, 0, 1.0, 2.0, 32).unwrap(),
@@ -278,40 +166,111 @@ mod tests {
                 ),
             ],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn refined_boundary_vertices_lie_on_the_circles() {
+        // Annulus 1 m < r < 2 m with 32 segments next to a square: at every level (0, 1, 2)
+        // every vertex on a segment edge lies on r = 1 m, r = 2 m (rel 1e-12) or on the
+        // square, the triangle count is 4^k times the coarse one, and no triangle is inverted.
+        let g = annulus_and_square();
+        let circles = [(O, 1.0), (O, 2.0)];
         let coarse = mesh_geometry(&g, &MeshOptions::default()).unwrap();
-        let fine = refine_uniform_on_circles(&coarse, &g, 2).unwrap();
-        assert_eq!(fine.triangles.len(), 16 * coarse.triangles.len());
-        let mut on_square = 0;
-        for &i in fine.segment_edges.iter().flatten() {
-            let p = fine.vertices[i];
-            let r = p.x.hypot(p.y);
-            if p.x >= 3.0 - 1e-12 {
-                on_square += 1;
-                let on_edge = (p.x - 3.0).abs() < 1e-12
-                    || (p.x - 4.0).abs() < 1e-12
-                    || (p.y.abs() - 1.0).abs() < 1e-12;
-                assert!(on_edge, "{p:?} is not on the square");
-            } else {
-                assert!(
-                    (r - 1.0).abs() < 1e-12 || (r - 2.0).abs() < 1e-12,
-                    "segment vertex at r = {r}"
-                );
+        for k in 0..3 {
+            let fine = refine_uniform_on_circles(&coarse, &circles, k).unwrap();
+            assert_eq!(fine.triangles.len(), 4usize.pow(k) * coarse.triangles.len());
+            let mut on_square = 0;
+            for &i in fine.segment_edges.iter().flatten() {
+                let p = fine.vertices[i];
+                let r = p.x.hypot(p.y);
+                if p.x >= 3.0 - 1e-12 {
+                    on_square += 1;
+                    let on_edge = (p.x - 3.0).abs() < 1e-12
+                        || (p.x - 4.0).abs() < 1e-12
+                        || (p.y.abs() - 1.0).abs() < 1e-12;
+                    assert!(on_edge, "{p:?} is not on the square");
+                } else {
+                    assert!(
+                        (r - 1.0).abs() < 1e-12 || (r - 2.0).abs() < 1e-12,
+                        "level {k}: segment vertex at r = {r}"
+                    );
+                }
             }
+            assert!(on_square > 0);
+            assert!((0..fine.triangles.len()).all(|t| fine.triangle_area(t) > 0.0));
         }
-        assert!(on_square > 0);
-        assert!((0..fine.triangles.len()).all(|t| fine.triangle_area(t) > 0.0));
-        // Radial projection of the edge midpoints bisects the angles, so each circle is at
-        // least as finely sampled as a regular 128-gon (more where the mesher split a chord),
-        // whose area is short of πr² by δ = 1 − 128/(2π)·sin(2π/128) = 4.0e-4 (inscribed
-        // regular n-gon). Annulus = outer disk − hole: |A − 3π| ≤ δ·(4π + π), relative to 3π
-        // at most 5/3·δ = 6.7e-4. Without the move it would stay at the 32-gon value,
-        // 6.4e-3 below 3π.
+        // Radial projection of the edge midpoints bisects the angles, so after two levels each
+        // circle is at least as finely sampled as a regular 128-gon (more where the mesher
+        // split a chord), whose area is short of πr² by δ = 1 − 128/(2π)·sin(2π/128) = 4.0e-4
+        // (inscribed regular n-gon). Annulus = outer disk − hole: |A − 3π| ≤ δ·(4π + π),
+        // relative to 3π at most 5/3·δ = 6.7e-4. Without the move it would stay at the
+        // 32-gon value, 6.4e-3 below 3π.
+        let fine = refine_uniform_on_circles(&coarse, &circles, 2).unwrap();
         let pi = std::f64::consts::PI;
         let delta = 1.0 - 128.0 / (2.0 * pi) * (2.0 * pi / 128.0).sin();
         let area = fine.region_area(RegionId(0));
         let rel = area / (3.0 * pi) - 1.0;
         assert!(rel.abs() <= 5.0 / 3.0 * delta, "area {area}, rel {rel}");
+    }
+
+    #[test]
+    fn snapping_moves_only_chord_points_of_the_listed_circles() {
+        // Level 0: an unlisted circle (r = 1 m) keeps its polygon, the square is untouched,
+        // and vertices that were already on a circle do not move.
+        let g = annulus_and_square();
+        let coarse = mesh_geometry(&g, &MeshOptions::default()).unwrap();
+        let snapped = refine_uniform_on_circles(&coarse, &[(O, 2.0)], 0).unwrap();
+        let cos = (std::f64::consts::PI / 32.0).cos();
+        let mut chord_points = 0;
+        for (i, (p, q)) in coarse.vertices.iter().zip(&snapped.vertices).enumerate() {
+            let (rp, rq) = (p.x.hypot(p.y), q.x.hypot(q.y));
+            if p.x >= 3.0 - 1e-12 || rp < 1.5 {
+                assert_eq!(p, q, "vertex {i} moved");
+            } else if p != q {
+                // A chord point of the 2 m circle: from the band r·cos(π/32) ≤ |p| < r onto it.
+                assert!(rp >= 2.0 * cos * (1.0 - 1e-12) && rp < 2.0, "r = {rp}");
+                assert!((rq - 2.0).abs() < 1e-12);
+                chord_points += 1;
+            }
+        }
+        assert!(
+            chord_points > 0,
+            "the mesher split no chord of the 2 m circle"
+        );
+    }
+
+    #[test]
+    fn closely_spaced_circles_stay_apart() {
+        // Two concentric circles 10 mm and 9.96 mm with 32 segments: the chord sag of the
+        // outer polygon (r·(1 − cos(π/32)) = 48 µm) exceeds the spacing (40 µm), so a distance
+        // band cannot tell the circles apart. Snapping follows the chords: after it and after
+        // two refinements every segment vertex is on exactly the circle of its polygon.
+        let (r_in, r_out) = (9.96e-3, 10e-3);
+        let g = Geometry::new(
+            ModelKind::Planar { length_z: 1.0 },
+            vec![
+                annulus(0, 0, r_in, r_out, 32).unwrap(),
+                annulus(1, 1, r_out, 16e-3, 32).unwrap(),
+            ],
+        )
+        .unwrap();
+        let coarse = mesh_geometry(&g, &crate::templates::mesh_options(0.75e-3)).unwrap();
+        let circles = [(O, r_in), (O, r_out), (O, 16e-3)];
+        for k in 0..3 {
+            let fine = refine_uniform_on_circles(&coarse, &circles, k).unwrap();
+            for &i in fine.segment_edges.iter().flatten() {
+                let r = fine.vertices[i].x.hypot(fine.vertices[i].y);
+                assert!(
+                    circles.iter().any(|&(_, rk)| (r / rk - 1.0).abs() < 1e-12),
+                    "level {k}: segment vertex at r = {r}"
+                );
+            }
+            // The thin annulus keeps its true area π(r_out² − r_in²) up to the polygon error.
+            let exact = std::f64::consts::PI * (r_out * r_out - r_in * r_in);
+            let rel = fine.region_area(RegionId(0)) / exact - 1.0;
+            assert!(rel.abs() < 0.01, "level {k}: thin annulus area rel {rel}");
+        }
     }
 
     #[test]
@@ -322,7 +281,8 @@ mod tests {
         )
         .unwrap();
         let coarse = mesh_geometry(&g, &MeshOptions::default()).unwrap();
-        assert!(refine_uniform_on_circles(&coarse, &g, 20).is_err());
-        assert_eq!(refine_uniform_on_circles(&coarse, &g, 0).unwrap(), coarse);
+        assert!(refine_uniform_on_circles(&coarse, &[(O, 1.0)], 20).is_err());
+        assert_eq!(refine_uniform_on_circles(&coarse, &[], 0).unwrap(), coarse);
+        assert!(refine_uniform_on_circles(&coarse, &[(O, -1.0)], 0).is_err());
     }
 }
