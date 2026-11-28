@@ -282,6 +282,110 @@ impl Mesh {
             segment_edges,
         })
     }
+
+    /// Moves every vertex of a segment edge that lies within `tol` (m) of one of the circles
+    /// (centre in m, radius in m, tolerance in m) radially onto that circle. Used once on a
+    /// fresh mesh so that the Steiner points the refinement inserted on the chords of a circle
+    /// polygon lie on the circle too; then [`Mesh::refine_uniform_on_circles`] keeps them there.
+    /// Choose `tol` slightly above the chord sag r·(1 − cos(π/n)) of the circle polygon and
+    /// below the distance to the nearest other constraint ring.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a radius not finite and > 0 m, a negative or
+    /// non-finite tolerance, a triangle inverted by the move.
+    pub fn snap_to_circles(&mut self, circles: &[(Point2, f64, f64)]) -> Result<()> {
+        if let Some(&(_, r, tol)) = circles
+            .iter()
+            .find(|(_, r, t)| !(*r > 0.0 && r.is_finite() && *t >= 0.0 && t.is_finite()))
+        {
+            return Err(Error::InvalidParameter(format!(
+                "circle radius must be finite and > 0 m and the tolerance >= 0 m, got {r} m, \
+                 {tol} m"
+            )));
+        }
+        let mut seg = vec![false; self.vertices.len()];
+        for &[a, b] in &self.segment_edges {
+            seg[a] = true;
+            seg[b] = true;
+        }
+        for (v, _) in seg.iter().enumerate().filter(|(_, s)| **s) {
+            let p = self.vertices[v];
+            for &(c, r, tol) in circles {
+                let d = (p.x - c.x).hypot(p.y - c.y);
+                if (d - r).abs() <= tol && d > 0.0 {
+                    self.vertices[v] =
+                        Point2::new(c.x + (p.x - c.x) * r / d, c.y + (p.y - c.y) * r / d);
+                    break;
+                }
+            }
+        }
+        for t in 0..self.triangles.len() {
+            if self.triangle_area(t) <= 0.0 {
+                return Err(Error::InvalidParameter(format!(
+                    "triangle {t} is inverted after snapping the boundary onto the circles"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Uniform refinement ([`Mesh::refine_uniform`]) that keeps curved boundaries on their
+    /// true circles: the midpoint of a segment edge whose two end points lie on one of the
+    /// `circles` (centre in m, radius in m; relative distance tolerance 1e-9) is moved radially
+    /// onto that circle. Without this a refinement study converges to the polygon, not the
+    /// circle. The moved midpoint shifts by the chord sag ≈ h²/(8r), far less than the element
+    /// size, so no triangle is inverted for meshes with segments shorter than the radius.
+    ///
+    /// Errors: as [`Mesh::refine_uniform`]; [`Error::InvalidParameter`] when a triangle
+    /// becomes inverted or degenerate by the projection, or a circle has a radius that is not
+    /// finite and > 0 m.
+    pub fn refine_uniform_on_circles(&self, circles: &[(Point2, f64)]) -> Result<Mesh> {
+        if let Some((_, r)) = circles.iter().find(|(_, r)| !(*r > 0.0 && r.is_finite())) {
+            return Err(Error::InvalidParameter(format!(
+                "circle radius must be finite and > 0 m, got {r}"
+            )));
+        }
+        let n0 = self.vertices.len();
+        let mut fine = self.refine_uniform()?;
+        let on = |p: Point2, (c, r): (Point2, f64)| -> bool {
+            ((p.x - c.x).hypot(p.y - c.y) - r).abs() <= 1e-9 * r
+        };
+        // Each new segment vertex m has two segment edges whose other ends are the parent edge.
+        let mut parents: Vec<[usize; 2]> = vec![[usize::MAX; 2]; fine.vertices.len()];
+        for &[a, b] in &fine.segment_edges {
+            let (old, new) = if a < n0 { (a, b) } else { (b, a) };
+            if new >= n0 && old < n0 {
+                let p = &mut parents[new];
+                if p[0] == usize::MAX {
+                    p[0] = old;
+                } else {
+                    p[1] = old;
+                }
+            }
+        }
+        for (m, [a, b]) in parents.into_iter().enumerate() {
+            if b == usize::MAX {
+                continue;
+            }
+            let (pa, pb) = (fine.vertices[a], fine.vertices[b]);
+            if let Some(&(c, r)) = circles.iter().find(|&&k| on(pa, k) && on(pb, k)) {
+                let p = fine.vertices[m];
+                let d = (p.x - c.x).hypot(p.y - c.y);
+                if d > 0.0 {
+                    fine.vertices[m] =
+                        Point2::new(c.x + (p.x - c.x) * r / d, c.y + (p.y - c.y) * r / d);
+                }
+            }
+        }
+        for t in 0..fine.triangles.len() {
+            if fine.triangle_area(t) <= 0.0 {
+                return Err(Error::InvalidParameter(format!(
+                    "triangle {t} is inverted after projecting the refined boundary onto the \
+                     circles"
+                )));
+            }
+        }
+        Ok(fine)
+    }
 }
 
 /// Meshes a geometry: CDT of all region polygons, quality refinement, region tagging.
