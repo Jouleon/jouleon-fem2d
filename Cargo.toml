@@ -10,6 +10,9 @@ rust-version.workspace = true
 [dependencies]
 jouleon-core = { workspace = true }
 spade = { version = "2.15", default-features = false }
+# Complex phasors (F3 time harmonic). MIT OR Apache-2.0, pure Rust, only depends on
+# num-traits (already in the lock file); builds for mobile and wasm32.
+num-complex = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Randomized polygon tests. MIT OR Apache-2.0, same configuration as in jouleon-core.
