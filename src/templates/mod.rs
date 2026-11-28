@@ -21,9 +21,14 @@ use crate::geometry::{Geometry, MaterialId, Point2, Polygon, Region, RegionId};
 use crate::mesh::{Mesh, MeshOptions};
 
 pub mod capacitance;
+pub mod eddy;
 pub mod inductance;
 
 pub use capacitance::{coax_capacitance, concentric_shells, parallel_plate, CapacitanceModel};
+pub use eddy::{
+    round_wire, slot_conductor, tube, two_wire, EddyCurrentModel, EddyCurrentResult,
+    EddyDiscretization,
+};
 pub use inductance::{coax_inductance, toroid_top_view, InductanceModel, InductanceResult};
 
 /// Segments of a full circle at fineness 1.
