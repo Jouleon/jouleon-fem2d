@@ -224,8 +224,16 @@ mod tests {
     fn snapping_moves_only_chord_points_of_the_listed_circles() {
         // Level 0: an unlisted circle (r = 1 m) keeps its polygon, the square is untouched,
         // and vertices that were already on a circle do not move.
+        // The area limit makes the mesher split chords of the 2 m circle (32-gon edge
+        // 0.39 m, so a 0.01 m² triangle needs shorter edges). Without it the test depended on
+        // incidental exterior refinement between circle and square, which the mesh frame
+        // (P5-FEM-08, issue #80) removed; the assertions are unchanged.
         let g = annulus_and_square();
-        let coarse = mesh_geometry(&g, &MeshOptions::default()).unwrap();
+        let opts = MeshOptions {
+            max_area: Some(0.01),
+            ..MeshOptions::default()
+        };
+        let coarse = mesh_geometry(&g, &opts).unwrap();
         let snapped = refine_uniform_on_circles(&coarse, &[(O, 2.0)], 0).unwrap();
         let cos = (std::f64::consts::PI / 32.0).cos();
         let mut chord_points = 0;
