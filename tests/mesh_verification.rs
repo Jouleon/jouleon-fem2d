@@ -455,6 +455,49 @@ fn check_with_angle(g: &Geometry, opts: &MeshOptions) -> bool {
     checked
 }
 
+/// Regression for GitHub issue #80 (P5-FEM-08), found by `random_star_polygons`: vertex 19 of
+/// this star lies almost on the convex-hull line from vertex 18 to vertex 0, so the concave
+/// pocket outside the polygon is a sliver between a hull edge and two polygon edges. The
+/// refinement used to loop there until the Steiner cap (`NoConvergence`). Expected: a
+/// conforming mesh with the exact shoelace area (checked by `check_mesh`) and, since no input
+/// angle is below the 25° target here (smallest ≈ 29° at vertex 18), every angle ≥ 25°.
+#[test]
+fn star_polygon_sliver_hull_pocket_issue_80() {
+    let angles = [
+        4.422030134019829,
+        4.555915782978399,
+        5.469469434377421,
+        2.965916331170782,
+        0.6951115443809518,
+        1.3944824158412377,
+        4.181751132165142,
+        3.1214733811936046,
+        1.6731207019194354,
+        4.119351072927322,
+        5.312093812951067,
+        4.537588720586518,
+        3.9602200401615213,
+        1.2929245525440003,
+        5.052256278982462,
+        0.8088242355902394,
+        2.7457102147630037,
+        3.205728757987026,
+        5.217514603997482,
+        3.3771342062631775,
+    ];
+    let mut radii = [0.3; 20];
+    radii[0] = 0.8163764592892152;
+    radii[18] = 0.7834907169816926;
+    radii[19] = 0.6790871897149723;
+    let poly = star_polygon(Point2::new(0.0, 0.0), 1.0, &angles, &radii).unwrap();
+    let g = planar(vec![region(1, poly)]);
+    assert!(min_input_angle_deg(&g) > 25.0);
+    let opts = MeshOptions::default();
+    let m = mesh_geometry(&g, &opts).unwrap();
+    check_mesh(&m, &g);
+    assert!(m.min_angle_deg() >= opts.min_angle_deg, "{}", m.min_angle_deg());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
 

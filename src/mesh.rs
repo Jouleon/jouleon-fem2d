@@ -547,6 +547,8 @@ pub fn mesh_geometry(geometry: &Geometry, options: &MeshOptions) -> Result<Mesh>
         }
     }
 
+    add_frame_if_hull_unconstrained(&mut cdt)?;
+
     let mut params = RefinementParameters::<f64>::new()
         .with_angle_limit(AngleLimit::from_deg(options.min_angle_deg))
         .with_max_additional_vertices(options.max_steiner_points);
@@ -562,6 +564,58 @@ pub fn mesh_geometry(geometry: &Geometry, options: &MeshOptions) -> Result<Mesh>
     }
 
     extract(geometry, &cdt)
+}
+
+/// Relative margin of the frame around the geometry's bounding box (fraction of the larger
+/// bounding-box side) used by [`add_frame_if_hull_unconstrained`].
+const FRAME_MARGIN: f64 = 0.5;
+
+/// Encloses the geometry in a constrained rectangular frame when the convex hull of the
+/// input is not made of polygon edges only (a concave outer boundary).
+///
+/// Why: spade treats convex-hull edges as fixed segments during refinement, although they are
+/// not part of the input. In a concave pocket the hull edge and the polygon edges meet at
+/// angles that are not input angles of the geometry and can be arbitrarily small (a polygon
+/// vertex almost on the hull line gives a sliver pocket, GitHub issue #80). Delaunay
+/// refinement has no termination guarantee there (Ruppert's analysis needs every angle between
+/// fixed segments to be an input angle; the small-angle exemptions of spade only know input
+/// segments), and the refinement loops until the Steiner cap. With the frame the hull is the
+/// frame (90° corners, far from the geometry), the pocket is bounded by polygon edges only and
+/// its former hull edge is an ordinary, flippable edge. The faces between the geometry and
+/// the frame belong to no region and are dropped by [`extract`], so the frame never appears in
+/// the output mesh.
+fn add_frame_if_hull_unconstrained(cdt: &mut Cdt) -> Result<()> {
+    if cdt.convex_hull().all(|e| e.is_constraint_edge()) {
+        return Ok(());
+    }
+    let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+    let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for v in cdt.vertices() {
+        let p = v.position();
+        (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
+    }
+    let m = FRAME_MARGIN * (x1 - x0).max(y1 - y0);
+    let corners = [
+        (x0 - m, y0 - m),
+        (x1 + m, y0 - m),
+        (x1 + m, y1 + m),
+        (x0 - m, y1 + m),
+    ];
+    let mut handles = Vec::with_capacity(4);
+    for (x, y) in corners {
+        handles.push(
+            cdt.insert(spade::Point2::new(x, y))
+                .map_err(|e| Error::InvalidParameter(format!("mesh frame ({x}, {y}) m: {e}")))?,
+        );
+    }
+    for i in 0..4 {
+        if cdt.try_add_constraint(handles[i], handles[(i + 1) % 4]).is_empty() {
+            return Err(Error::InvalidParameter(
+                "mesh frame edge crosses a polygon edge".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Groups the inner faces into components separated by constraint edges, assigns each
