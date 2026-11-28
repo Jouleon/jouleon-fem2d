@@ -495,7 +495,11 @@ fn star_polygon_sliver_hull_pocket_issue_80() {
     let opts = MeshOptions::default();
     let m = mesh_geometry(&g, &opts).unwrap();
     check_mesh(&m, &g);
-    assert!(m.min_angle_deg() >= opts.min_angle_deg, "{}", m.min_angle_deg());
+    assert!(
+        m.min_angle_deg() >= opts.min_angle_deg,
+        "{}",
+        m.min_angle_deg()
+    );
 }
 
 proptest! {

@@ -609,7 +609,10 @@ fn add_frame_if_hull_unconstrained(cdt: &mut Cdt) -> Result<()> {
         );
     }
     for i in 0..4 {
-        if cdt.try_add_constraint(handles[i], handles[(i + 1) % 4]).is_empty() {
+        if cdt
+            .try_add_constraint(handles[i], handles[(i + 1) % 4])
+            .is_empty()
+        {
             return Err(Error::InvalidParameter(
                 "mesh frame edge crosses a polygon edge".into(),
             ));
