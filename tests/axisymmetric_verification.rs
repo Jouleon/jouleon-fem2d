@@ -182,4 +182,6 @@ fn mutual_inductance_converges_at_second_order() {
         .collect();
     let order = (e[0] / e[1]).log2();
     eprintln!("errors {e:?}, order {order}");
+    // P1 energy-norm error O(h) gives O(h²) for the inductance (a quadratic functional).
+    assert!(order > 1.5, "observed order {order}, errors {e:?}");
 }

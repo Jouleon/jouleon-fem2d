@@ -9,7 +9,8 @@
 //! error is ~ (D/R)³, D the largest distance of a coil corner from the centre. The template
 //! puts the box at R ≥ [`R_OVER_D`]·D, so (D/R)³ ≤ 1/40³ ≈ 1.6e-5 and the truncation error is
 //! a few 1e-5 at most: well inside the 1 % tolerance and below the P1 discretisation error.
-//! For the case `field2d/coaxial-coils-m` the formula above gives ΔM/M ≈ 6e-6.
+//! For the case `field2d/coaxial-coils-m` the formula above gives ΔM/M ≈ 1.3e-5
+//! (a_1 = 11 mm, a_2 = 15 mm, R = 40·16.4 mm).
 //!
 //! **Mesh.** A structured tensor grid on [0, R] × [z_c − R, z_c + R], each cell split into two
 //! right triangles. The grid lines contain every coil edge, are uniform with spacing h0 inside
