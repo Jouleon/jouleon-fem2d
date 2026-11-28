@@ -27,7 +27,18 @@ impl CapacitanceModel {
     ///
     /// Errors: meshing errors and errors of [`capacitance_matrix`].
     pub fn solve(&self) -> Result<CapacitanceMatrix> {
+        self.solve_refined(0)
+    }
+
+    /// As [`CapacitanceModel::solve`], on the template mesh after `refinements` uniform
+    /// refinements with the circles re-sampled on the true curve
+    /// ([`super::refine_uniform_on_circles`]); 0 is the template mesh itself. Element size
+    /// h_template/2^refinements.
+    ///
+    /// Errors: as [`CapacitanceModel::solve`] and [`super::refine_uniform_on_circles`].
+    pub fn solve_refined(&self, refinements: u32) -> Result<CapacitanceMatrix> {
         let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.geometry, refinements)?;
         capacitance_matrix(&ElectrostaticProblem {
             mesh: &mesh,
             eps_r: &self.eps_r,
@@ -198,6 +209,28 @@ mod tests {
             c.vertices
         );
         assert!((2.0 * c.energy_j_per_m[0] / c.c[0][0] - 1.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn coax_uniform_refinement_converges_to_the_circle_at_second_order() {
+        // Red refinement with the circles re-sampled: h halves exactly, so the error of the
+        // energy quantity C' against the closed form falls by 4 per level (P1, O(h²)), and it
+        // tends to the circle, not to the 64-gon of the coarse mesh (Richardson removes the
+        // O(h²) term, so the extrapolated value must match the closed form of the circle).
+        let exact = coax_exact(1e-3, 3.3e-3, 2.1);
+        let model = coax_capacitance(1e-3, 3.3e-3, 2.1, 0.25).unwrap();
+        let q: Vec<f64> = (0..3)
+            .map(|k| model.solve_refined(k).unwrap().c[0][0])
+            .collect();
+        let e: Vec<f64> = q.iter().map(|c| c - exact).collect();
+        for w in e.windows(2) {
+            let order = (w[0] / w[1]).log2();
+            assert!((order - 2.0).abs() < 0.2, "order {order}, errors {e:?}");
+        }
+        let est = crate::verification::richardson_halving(&q).unwrap();
+        let rel = est.extrapolated / exact - 1.0;
+        assert!(rel.abs() < 1e-4, "extrapolated rel {rel}, values {q:?}");
+        assert_eq!(model.solve().unwrap(), model.solve_refined(0).unwrap());
     }
 
     #[test]

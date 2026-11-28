@@ -10,7 +10,8 @@
 //! - [`fe`]: P1 triangle (shape-function gradients, element stiffness), degree-4 quadrature.
 //! - [`sparse`]: CSR matrix and Jacobi-preconditioned conjugate gradients.
 //! - [`poisson`]: assembly and Dirichlet solve of −∇·(k∇u) = f, L2/H1 error norms.
-//! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01).
+//! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01), observed order
+//!   and Richardson extrapolation of refinement studies (P5-AI-05).
 //! - [`constants`]: ε0 and μ0 (CODATA 2018).
 //! - [`electrostatics`]: F4 planar, Maxwell capacitance matrix by residual charge (P5-FEM-02).
 //! - [`magnetostatics`]: F2 planar with current-driven (solid or stranded) conductors,
@@ -36,4 +37,7 @@ pub mod verification;
 
 pub use geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 pub use mesh::{mesh_geometry, Mesh, MeshOptions};
-pub use verification::{laplace_manufactured_study, ConvergenceLevel, ConvergenceStudy};
+pub use verification::{
+    laplace_manufactured_study, richardson_halving, ConvergenceLevel, ConvergenceStudy,
+    RichardsonEstimate,
+};

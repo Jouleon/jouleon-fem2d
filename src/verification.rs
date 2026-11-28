@@ -137,6 +137,58 @@ pub fn laplace_manufactured_study(h: &[f64]) -> Result<ConvergenceStudy> {
     })
 }
 
+/// Observed order and Richardson extrapolation of a refinement study, see
+/// [`richardson_halving`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RichardsonEstimate {
+    /// Observed order p = log2((q₁ − q₂)/(q₂ − q₃)) of the last three levels, dimensionless.
+    pub observed_order: f64,
+    /// Richardson-extrapolated value q₃ + (q₃ − q₂)/(2^p − 1) with the observed p, in the unit
+    /// of the quantity.
+    pub extrapolated: f64,
+}
+
+/// Observed order of accuracy and Richardson extrapolation from a sequence of values
+/// `q` (coarse to fine, any unit) computed on meshes whose element size halves from level to
+/// level. Uses the last three values q₁, q₂, q₃:
+///
+/// p = log2((q₁ − q₂)/(q₂ − q₃)),  q_ext = q₃ + (q₃ − q₂)/(2^p − 1).
+///
+/// This is numerical post-processing of solver outputs (no physics). Reference: Roache,
+/// *Verification and Validation in Computational Science and Engineering*, Hermosa 1998,
+/// §5.4 (observed order from three grids, generalised Richardson extrapolation).
+///
+/// Errors ([`Error::InvalidParameter`]): fewer than three values, a non-finite value, or
+/// differences that do not converge monotonically ((q₁ − q₂)/(q₂ − q₃) not finite and > 1,
+/// i.e. p not > 0): the meshes are then not in the asymptotic range and no order can be given.
+pub fn richardson_halving(q: &[f64]) -> Result<RichardsonEstimate> {
+    if q.len() < 3 {
+        return Err(Error::InvalidParameter(format!(
+            "an observed order needs at least 3 levels, got {}",
+            q.len()
+        )));
+    }
+    if let Some(bad) = q.iter().find(|v| !v.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "convergence study values must be finite, got {bad}"
+        )));
+    }
+    let [q1, q2, q3] = [q[q.len() - 3], q[q.len() - 2], q[q.len() - 1]];
+    let ratio = (q1 - q2) / (q2 - q3);
+    if !(ratio.is_finite() && ratio > 1.0) {
+        return Err(Error::InvalidParameter(format!(
+            "no monotone convergence on the last three levels ({q1}, {q2}, {q3}): \
+             (q1 - q2)/(q2 - q3) = {ratio}, must be > 1; the meshes are not in the \
+             asymptotic range"
+        )));
+    }
+    let p = ratio.log2();
+    Ok(RichardsonEstimate {
+        observed_order: p,
+        extrapolated: q3 + (q3 - q2) / (2f64.powf(p) - 1.0),
+    })
+}
+
 fn solve_level(mesh: &Mesh) -> Result<(f64, f64)> {
     let k = assemble_stiffness(mesh, &vec![1.0; mesh.triangles.len()])?;
     let bd = mesh.boundary_vertices();
@@ -182,6 +234,36 @@ mod tests {
         let gx = (u(Point2::new(p.x + d, p.y)) - u(Point2::new(p.x - d, p.y))) / (2.0 * d);
         let gy = (u(Point2::new(p.x, p.y + d)) - u(Point2::new(p.x, p.y - d))) / (2.0 * d);
         assert!((g[0] - gx).abs() < 1e-7 && (g[1] - gy).abs() < 1e-7);
+    }
+
+    #[test]
+    fn richardson_matches_hand_computed_values() {
+        // q = 1 + h² at h = 1, 1/2, 1/4: 2, 1.25, 1.0625; differences 0.75 and 0.1875, ratio 4,
+        // p = 2, q_ext = 1.0625 − 0.1875/3 = 1.
+        let e = richardson_halving(&[2.0, 1.25, 1.0625]).unwrap();
+        assert!((e.observed_order - 2.0).abs() < 1e-14);
+        assert!((e.extrapolated - 1.0).abs() < 1e-14);
+        // q = 5 − 2h at h = 1, 1/2, 1/4 (from below): 3, 4, 4.5; ratio 2, p = 1, q_ext = 5.
+        let e = richardson_halving(&[3.0, 4.0, 4.5]).unwrap();
+        assert!((e.observed_order - 1.0).abs() < 1e-14);
+        assert!((e.extrapolated - 5.0).abs() < 1e-14);
+        // Only the last three levels count: a leading outlier is ignored.
+        let e = richardson_halving(&[100.0, 2.0, 1.25, 1.0625]).unwrap();
+        assert!((e.observed_order - 2.0).abs() < 1e-14);
+        // Ratio 8 (differences 0.8, 0.1): p = 3, q_ext = 0.1 − 0.1/7 = 0.6/7.
+        let e = richardson_halving(&[1.0, 0.2, 0.1]).unwrap();
+        assert!((e.observed_order - 3.0).abs() < 1e-14);
+        assert!((e.extrapolated - 0.6 / 7.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn richardson_rejects_non_convergent_sequences() {
+        assert!(richardson_halving(&[1.0, 2.0]).is_err());
+        assert!(richardson_halving(&[1.0, f64::NAN, 2.0]).is_err());
+        assert!(richardson_halving(&[1.0, 1.0, 1.0]).is_err()); // 0/0
+        assert!(richardson_halving(&[2.0, 1.5, 1.5]).is_err()); // q2 = q3
+        assert!(richardson_halving(&[2.0, 1.0, 1.5]).is_err()); // oscillating
+        assert!(richardson_halving(&[2.0, 1.5, 1.0]).is_err()); // not converging (ratio 1)
     }
 
     #[test]
