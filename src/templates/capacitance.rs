@@ -2,9 +2,9 @@
 
 use jouleon_core::{Error, Result};
 
-use super::{annulus, circle_segments, disk, increasing, mesh_options, positive};
+use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
 use crate::electrostatics::{capacitance_matrix, CapacitanceMatrix, ElectrostaticProblem};
-use crate::geometry::{Geometry, MaterialId, ModelKind, Polygon, Region, RegionId};
+use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, MeshOptions};
 
 /// A ready-to-solve electrostatic model (planar, per unit length).
@@ -20,6 +20,10 @@ pub struct CapacitanceModel {
     pub ground: Vec<RegionId>,
     /// Mesh options of the template at the requested fineness.
     pub mesh_options: MeshOptions,
+    /// Physical circles of the geometry as (centre in m, radius in m): the mesh vertices on
+    /// their polygons are moved onto the true circles ([`super::refine_uniform_on_circles`]).
+    /// Empty for a template without curved boundaries.
+    pub circles: Vec<(Point2, f64)>,
 }
 
 impl CapacitanceModel {
@@ -32,13 +36,14 @@ impl CapacitanceModel {
 
     /// As [`CapacitanceModel::solve`], on the template mesh after `refinements` uniform
     /// refinements with the circles re-sampled on the true curve
-    /// ([`super::refine_uniform_on_circles`]); 0 is the template mesh itself. Element size
+    /// ([`super::refine_uniform_on_circles`] with [`CapacitanceModel::circles`]); 0 is the template
+    /// mesh itself (its chord Steiner points snapped onto the circles). Element size
     /// h_template/2^refinements.
     ///
     /// Errors: as [`CapacitanceModel::solve`] and [`super::refine_uniform_on_circles`].
     pub fn solve_refined(&self, refinements: u32) -> Result<CapacitanceMatrix> {
         let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
-        let mesh = super::refine_uniform_on_circles(&mesh, &self.geometry, refinements)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
         capacitance_matrix(&ElectrostaticProblem {
             mesh: &mesh,
             eps_r: &self.eps_r,
@@ -76,6 +81,7 @@ pub fn coax_capacitance(
         conductors: vec![vec![RegionId(0)]],
         ground: vec![RegionId(2)],
         mesh_options: mesh_options((r_outer - r_inner) / (16.0 * fineness)),
+        circles: centred(&[r_inner, r_outer, 1.2 * r_outer]),
     })
 }
 
@@ -119,6 +125,13 @@ pub fn concentric_shells(
         conductors: vec![vec![RegionId(0)], vec![RegionId(2)]],
         ground: vec![RegionId(4)],
         mesh_options: mesh_options(gap / (16.0 * fineness)),
+        circles: centred(&[
+            r_inner,
+            r_shell_inner,
+            r_shell_outer,
+            r_ground,
+            1.1 * r_ground,
+        ]),
     })
 }
 
@@ -182,6 +195,7 @@ pub fn parallel_plate(
         conductors: vec![vec![RegionId(1)]],
         ground: vec![RegionId(0)],
         mesh_options: mesh_options(h),
+        circles: Vec::new(),
     })
 }
 

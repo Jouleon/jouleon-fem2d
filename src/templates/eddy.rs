@@ -313,8 +313,8 @@ impl EddyCurrentModel {
     }
 
     /// Meshes the model at frequency `f` (Hz, ≥ 0; 0 = static), refines the mesh
-    /// `refinement` times uniformly ([`Mesh::refine_uniform_on_circles`]: every triangle split
-    /// into four, new boundary vertices on the true circles; 0 = the default mesh, at most
+    /// `refinement` times uniformly ([`super::refine_uniform_on_circles`]: every triangle
+    /// split into four, boundary vertices on the true circles; 0 = the default mesh, at most
     /// [`MAX_REFINEMENT`]) and extracts R', L' and Z'. Uniform refinement halves h exactly and
     /// keeps the mesh nested, so a refinement study shows the a-priori P1 order (2 for the
     /// energy-type R' and L'), unlike re-meshing with a larger fineness.
@@ -353,20 +353,9 @@ impl EddyCurrentModel {
             )));
         }
         let d = self.discretize(f)?;
-        let mut mesh = mesh_geometry(&d.geometry, &d.mesh_options)?;
-        let snap: Vec<(Point2, f64, f64)> = d
-            .circles
-            .iter()
-            .map(|&(c, r, n)| {
-                let sag = r * (1.0 - (std::f64::consts::PI / n as f64).cos());
-                (c, r, 1.5 * sag + 1e-12 * r)
-            })
-            .collect();
-        mesh.snap_to_circles(&snap)?;
+        let mesh = mesh_geometry(&d.geometry, &d.mesh_options)?;
         let circles: Vec<(Point2, f64)> = d.circles.iter().map(|&(c, r, _)| (c, r)).collect();
-        for _ in 0..refinement {
-            mesh = mesh.refine_uniform_on_circles(&circles)?;
-        }
+        let mesh = super::refine_uniform_on_circles(&mesh, &circles, refinement)?;
         Ok((mesh, d))
     }
 
