@@ -23,6 +23,7 @@
 //!
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
+pub mod axisymmetric;
 pub mod constants;
 pub mod eddy;
 pub mod electrostatics;

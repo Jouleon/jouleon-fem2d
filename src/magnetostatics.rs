@@ -91,7 +91,11 @@ pub struct InductanceMatrix {
     pub triangles: usize,
 }
 
-fn material_value(table: &[(MaterialId, f64)], m: MaterialId, what: &str) -> Result<f64> {
+pub(crate) fn material_value(
+    table: &[(MaterialId, f64)],
+    m: MaterialId,
+    what: &str,
+) -> Result<f64> {
     let v = table
         .iter()
         .find(|(id, _)| *id == m)
@@ -106,7 +110,7 @@ fn material_value(table: &[(MaterialId, f64)], m: MaterialId, what: &str) -> Res
     Ok(v)
 }
 
-fn check_part(mesh: &Mesh, part: &CoilPart, ci: usize, k: usize) -> Result<f64> {
+pub(crate) fn check_part(mesh: &Mesh, part: &CoilPart, ci: usize, k: usize) -> Result<f64> {
     if !(part.turns > 0.0 && part.turns.is_finite()) {
         return Err(Error::InvalidParameter(format!(
             "coil {ci} part {k}: turns must be finite and > 0, got {}",
