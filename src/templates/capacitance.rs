@@ -215,8 +215,8 @@ mod tests {
     fn coax_uniform_refinement_converges_to_the_circle_at_second_order() {
         // Red refinement with the circles re-sampled: h halves exactly, so the error of the
         // energy quantity C' against the closed form falls by 4 per level (P1, O(h²)), and it
-        // tends to the circle, not to the 64-gon of the coarse mesh (whose own C' differs from
-        // the circle's by about 1e-3 relative; Richardson removes the O(h²) term).
+        // tends to the circle, not to the 64-gon of the coarse mesh (Richardson removes the
+        // O(h²) term, so the extrapolated value must match the closed form of the circle).
         let exact = coax_exact(1e-3, 3.3e-3, 2.1);
         let model = coax_capacitance(1e-3, 3.3e-3, 2.1, 0.25).unwrap();
         let q: Vec<f64> = (0..3)
