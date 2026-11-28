@@ -11,14 +11,21 @@
 //! - [`sparse`]: CSR matrix and Jacobi-preconditioned conjugate gradients.
 //! - [`poisson`]: assembly and Dirichlet solve of −∇·(k∇u) = f, L2/H1 error norms.
 //! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01).
+//! - [`constants`]: ε0 and μ0 (CODATA 2018).
+//! - [`electrostatics`]: F4 planar, Maxwell capacitance matrix by residual charge (P5-FEM-02).
+//! - [`templates`]: parametric models (coax, concentric shells, parallel plate) with a mesh
+//!   fineness that re-samples curved boundaries at every level.
 //!
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
+pub mod constants;
+pub mod electrostatics;
 pub mod fe;
 pub mod geometry;
 pub mod mesh;
 pub mod poisson;
 pub mod sparse;
+pub mod templates;
 pub mod verification;
 
 pub use geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};

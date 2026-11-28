@@ -154,6 +154,56 @@ impl Mesh {
         out
     }
 
+    /// Indices (sorted, unique) of all vertices of the triangles that belong to one of the
+    /// regions `ids`. Used to fix the potential of a conductor region (its interior and its
+    /// boundary). Empty when no triangle carries one of the ids.
+    pub fn region_vertices(&self, ids: &[RegionId]) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .triangles
+            .iter()
+            .zip(&self.triangle_regions)
+            .filter(|(_, r)| ids.contains(r))
+            .flat_map(|(tri, _)| tri.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Indices (sorted, unique) of the vertices on domain-boundary edges (edges of exactly one
+    /// triangle) whose triangle belongs to one of the regions `ids`.
+    ///
+    /// This selects a boundary by region tag: for an annulus region that closes the domain it
+    /// returns the outer circle only, because the inner circle is shared with the neighbouring
+    /// region. The edges of an empty hole in one of these regions are domain-boundary edges
+    /// too and are included.
+    pub fn region_boundary_vertices(&self, ids: &[RegionId]) -> Vec<usize> {
+        let mut edges: Vec<([usize; 2], bool)> = Vec::with_capacity(3 * self.triangles.len());
+        for (tri, r) in self.triangles.iter().zip(&self.triangle_regions) {
+            let tagged = ids.contains(r);
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                edges.push(([a.min(b), a.max(b)], tagged));
+            }
+        }
+        edges.sort_unstable_by_key(|e| e.0);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < edges.len() {
+            let mut j = i + 1;
+            while j < edges.len() && edges[j].0 == edges[i].0 {
+                j += 1;
+            }
+            if j - i == 1 && edges[i].1 {
+                out.extend_from_slice(&edges[i].0);
+            }
+            i = j;
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Uniform ("red") refinement: every triangle is split into four similar triangles by
     /// its edge midpoints. The mesh size h halves, all angles are kept (so the minimum angle
     /// and the mesh quality stay the same), region and material tags are inherited and every
