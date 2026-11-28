@@ -13,8 +13,10 @@
 //! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01).
 //! - [`constants`]: ε0 and μ0 (CODATA 2018).
 //! - [`electrostatics`]: F4 planar, Maxwell capacitance matrix by residual charge (P5-FEM-02).
-//! - [`templates`]: parametric models (coax, concentric shells, parallel plate) with a mesh
-//!   fineness that re-samples curved boundaries at every level.
+//! - [`magnetostatics`]: F2 planar with current-driven (solid or stranded) conductors,
+//!   inductance matrix by flux linkage, DC resistance (P5-FEM-03).
+//! - [`templates`]: parametric models (coax, concentric shells, parallel plate, coax loop,
+//!   toroid top view) with a mesh fineness that re-samples curved boundaries at every level.
 //!
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
@@ -22,6 +24,7 @@ pub mod constants;
 pub mod electrostatics;
 pub mod fe;
 pub mod geometry;
+pub mod magnetostatics;
 pub mod mesh;
 pub mod poisson;
 pub mod sparse;

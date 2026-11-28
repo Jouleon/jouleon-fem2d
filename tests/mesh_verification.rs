@@ -536,3 +536,42 @@ proptest! {
         check_with_angle(&g, &MeshOptions::default());
     }
 }
+
+/// Region-tag vertex selection (used for conductor potentials and A = 0 boundaries): for a
+/// disk inside an annulus, the annulus' domain boundary is the outer circle only, and the
+/// vertices of the disk are exactly the vertices inside or on the inner circle.
+#[test]
+fn region_tag_vertex_selection() {
+    let c = Point2::new(0.0, 0.0);
+    let (r1, r2, n) = (1.0, 2.0, 32);
+    let g = planar(vec![
+        region(0, Polygon::circle(c, r1, n).unwrap()),
+        region(1, Polygon::circle(c, r2, n).unwrap()).with_hole(Polygon::circle(c, r1, n).unwrap()),
+    ]);
+    let m = mesh_geometry(
+        &g,
+        &MeshOptions {
+            max_area: Some(0.05),
+            ..MeshOptions::default()
+        },
+    )
+    .unwrap();
+    let radius = |v: usize| (m.vertices[v].x.powi(2) + m.vertices[v].y.powi(2)).sqrt();
+    // Vertices on a chord of the n-gon lie between r·cos(π/n) and r.
+    let on_ring = |v: usize, r: f64| {
+        let d = radius(v);
+        d <= r * (1.0 + 1e-12) && d >= r * (std::f64::consts::PI / n as f64).cos() * (1.0 - 1e-12)
+    };
+    let outer = m.region_boundary_vertices(&[RegionId(1)]);
+    assert!(outer.len() >= n);
+    assert!(outer.iter().all(|&v| on_ring(v, r2)));
+    assert_eq!(outer, m.boundary_vertices());
+    // The disk touches the domain boundary nowhere.
+    assert!(m.region_boundary_vertices(&[RegionId(0)]).is_empty());
+    let disk = m.region_vertices(&[RegionId(0)]);
+    let expected: Vec<usize> = (0..m.vertices.len())
+        .filter(|&v| radius(v) <= r1 * (1.0 + 1e-12))
+        .collect();
+    assert_eq!(disk, expected);
+    assert!(m.region_vertices(&[RegionId(7)]).is_empty());
+}

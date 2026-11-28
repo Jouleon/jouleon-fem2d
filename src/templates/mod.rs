@@ -14,8 +14,10 @@ use crate::geometry::{MaterialId, Point2, Polygon, Region, RegionId};
 use crate::mesh::MeshOptions;
 
 pub mod capacitance;
+pub mod inductance;
 
 pub use capacitance::{coax_capacitance, concentric_shells, parallel_plate, CapacitanceModel};
+pub use inductance::{coax_inductance, toroid_top_view, InductanceModel, InductanceResult};
 
 /// Segments of a full circle at fineness 1.
 pub(crate) const CIRCLE_SEGMENTS: f64 = 256.0;
