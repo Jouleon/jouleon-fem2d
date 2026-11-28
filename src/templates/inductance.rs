@@ -138,8 +138,10 @@ pub fn coax_inductance(
 /// so no field outside). End turns on the top and bottom faces are not part of the planar
 /// model. No σ: the winding resistance needs wire data.
 ///
-/// Closed form of the core part: L = μ0·μ_r·N²·h/(2π)·ln(r2/r1) (the winding layers add a
-/// small positive part).
+/// Closed form of the core part: L = μ0·μ_r·N²·h/(2π)·ln(r2/r1). The winding layers add a
+/// positive part of relative size ≈ (t/r)/(3·μ_r·ln(r2/r1)) (t/r: layer thickness over its
+/// radius): 2.9e-5 for the ferrite case `toroid-l` (μ_r = 2000), but about 6 % for an air core
+/// of the same dimensions, so it is not negligible at low μ_r.
 ///
 /// Errors ([`jouleon_core::Error::InvalidParameter`]): radii not increasing, winding thicker
 /// than the hole radius, a non-positive or non-finite dimension, N or μ_r, fineness out of
