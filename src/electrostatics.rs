@@ -47,8 +47,11 @@ pub struct ElectrostaticProblem<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapacitanceMatrix {
     /// Maxwell capacitance matrix C'_ij in F/m (per unit length of the planar model), conductor
-    /// order as in [`ElectrostaticProblem::conductors`]. Symmetric, C'_ii > 0, C'_ij ≤ 0 for
-    /// i ≠ j, row sums ≥ 0 (row sum = partial capacitance to ground).
+    /// order as in [`ElectrostaticProblem::conductors`]. Symmetric (exactly, by construction)
+    /// and C'_ii > 0. C'_ij ≤ 0 for i ≠ j and row sums ≥ 0 (row sum = partial capacitance to
+    /// ground) hold for the exact field and, up to discretisation, for the FEM result (strictly
+    /// only on meshes with a discrete maximum principle, e.g. Delaunay without obtuse angles
+    /// opposite interface edges).
     pub c: Vec<Vec<f64>>,
     /// Stored energy per unit length W'_j = ½·φ_jᵀKφ_j for conductor j at 1 V, J/m. Cross-check:
     /// 2·W'_j equals C'_jj up to solver rounding.

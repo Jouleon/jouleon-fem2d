@@ -5,6 +5,7 @@
 //! default 1). The fineness scales the number of segments of every circle and divides the
 //! maximum element size, so a convergence study re-samples the true circles at each level
 //! (uniform refinement of a polygonal circle would converge to the polygon, not the circle).
+//! Meshes are capped at [`MAX_STEINER_POINTS`] Steiner points; a finer request is an error.
 //! The default mesh (fineness 1) is chosen so that the static extraction is within 0.5 % of
 //! the closed form for the template's verification cases.
 
@@ -42,9 +43,14 @@ pub(crate) fn circle_segments(fineness: f64) -> Result<usize> {
 }
 
 /// Mesh options with the maximum edge length `h` (m): max triangle area = √3/4·h².
+/// Templates refuse to insert more Steiner points than this (an error instead of a stalled
+/// solve with the Jacobi-PCG solver); about 40 times the default coax mesh.
+pub(crate) const MAX_STEINER_POINTS: usize = 400_000;
+
 pub(crate) fn mesh_options(h: f64) -> MeshOptions {
     MeshOptions {
         max_area: Some(3f64.sqrt() / 4.0 * h * h),
+        max_steiner_points: MAX_STEINER_POINTS,
         ..MeshOptions::default()
     }
 }

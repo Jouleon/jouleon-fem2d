@@ -147,7 +147,9 @@ pub fn parallel_plate(
         y += t;
         t_min = t_min.min(t);
     }
-    let plate = 0.1 * y;
+    // Electrode plates as thick as the thinnest layer: their interior is fixed, so they only
+    // need to be meshable, not fine.
+    let plate = t_min;
     regions.push(Region::new(
         RegionId(0),
         MaterialId(0),
@@ -158,7 +160,11 @@ pub fn parallel_plate(
         MaterialId(0),
         Polygon::rectangle(0.0, y, width, y + plate)?,
     ));
-    let h = t_min.min(width).min(plate) / (4.0 * fineness);
+    // The exact potential is piecewise linear in y, which P1 reproduces on any mesh that
+    // conforms to the layer interfaces, so the element size only needs to resolve the width
+    // coarsely (the angle limit grades the elements near thin layers). This keeps the vertex
+    // count ~ width/t_min instead of (width/t_min)².
+    let h = (width / 32.0).max(t_min) / fineness;
     Ok(CapacitanceModel {
         geometry: Geometry::new(PLANAR, regions)?,
         eps_r: eps,
@@ -255,6 +261,26 @@ mod tests {
             .unwrap();
         let exact = 1.0 / (0.0002 / (EPSILON_0 * 2.0 * 0.01) + 0.0008 / (EPSILON_0 * 6.0 * 0.01));
         assert!((c.c[0][0] / exact - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thin_wide_plate_stays_small_and_exact() {
+        // Width/thickness 1000: the mesh grows ~ width/t, not (width/t)².
+        let c = parallel_plate(0.1, &[(1e-4, 3.0)], 1.0)
+            .unwrap()
+            .solve()
+            .unwrap();
+        let exact = EPSILON_0 * 3.0 * 0.1 / 1e-4;
+        assert!((c.c[0][0] / exact - 1.0).abs() < 1e-9);
+        assert!(c.vertices < 50_000, "{} vertices", c.vertices);
+    }
+
+    #[test]
+    fn oversized_mesh_is_an_error() {
+        assert!(coax_capacitance(1e-3, 3.3e-3, 2.1, 16.0)
+            .unwrap()
+            .solve()
+            .is_err());
     }
 
     #[test]
