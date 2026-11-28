@@ -2,11 +2,12 @@
 //!
 //! **Skin-depth grading.** The mesh is built per frequency. Below every conductor surface
 //! that carries the skin current, constraint rings (circles) or lines (slot) are inserted at
-//! depths growing from h_s = δ/(4·fineness) by about 30 % per layer until the conductor's
-//! interior size h_c is reached (δ = √(2/(ωμσ)), skin depth). The constrained Delaunay
-//! refinement then keeps triangles of about the ring spacing between the rings, so the
-//! exponential current layer has at least 4 elements per δ at fineness 1. At low frequency
-//! (δ/4 > h_c) the conductor gets uniform rings of spacing h_c, so the mesh does not depend on
+//! depths growing from h_s = δ/(8·fineness) (`ELEMENTS_PER_DELTA` = 8) by 30 % per layer
+//! (`GROWTH`) until the conductor's interior size h_c is reached (δ = √(2/(ωμσ)), skin
+//! depth). The constrained Delaunay refinement then keeps triangles of about the ring spacing
+//! between the rings, so the first skin depth below the surface holds about 4 layers at
+//! fineness 1 (δ/8 + 1.3·δ/8 + 1.3²·δ/8 + 1.3³·δ/8 ≈ 0.77·δ). At low frequency
+//! (δ/8 > h_c) the conductor gets uniform rings of spacing h_c, so the mesh does not depend on
 //! f any more (the f = 0 and f = 1 Hz meshes of a template are identical).
 //!
 //! **Fineness.** As for the static templates ([`crate::templates`]): every length scale of
@@ -600,8 +601,11 @@ pub fn slot_conductor(
 
 /// Two parallel round wires of radius `radius` (m) at the centre distance `distance` (m),
 /// currents +I (left, x = −d/2) and −I (right), in open space truncated by A = 0 on a circle of
-/// radius [`TWO_WIRE_DOMAIN`]·d (the far field of the pair is a line dipole, so the truncation
-/// changes R' by about (d/(2R))² ≈ 2e-4 relative). Result: loop R' and L' of both wires.
+/// radius R = [`TWO_WIRE_DOMAIN`]·d. The far field of the pair is a line dipole; A = 0 on the
+/// circle is equivalent to image currents ∓I at ±2R²/d, whose almost uniform field at the
+/// wires lowers the neighbour field μ0·I/(2π·d) by the factor (d/R)² ≈ 6e-4. The proximity
+/// loss changes by about twice that, R' by less than 3e-4 relative (proximity share ≤ 0.25
+/// for the proximity-two-wires case). Result: loop R' and L' of both wires.
 /// Material and fineness as for [`round_wire`].
 ///
 /// Errors ([`Error::InvalidParameter`]): not 0 < 2·radius < distance, σ, μ_r or fineness out
