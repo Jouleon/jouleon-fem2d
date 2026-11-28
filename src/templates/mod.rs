@@ -22,16 +22,20 @@ use crate::mesh::{Mesh, MeshOptions};
 
 pub mod axisymmetric;
 pub mod capacitance;
+pub mod current_flow;
 pub mod eddy;
 pub mod inductance;
+pub mod microstrip;
 
 pub use axisymmetric::{coaxial_coils, AxisymmetricInductanceModel, CoaxialCoil};
 pub use capacitance::{coax_capacitance, concentric_shells, parallel_plate, CapacitanceModel};
+pub use current_flow::{bar, CurrentFlowModel};
 pub use eddy::{
     round_wire, slot_conductor, tube, two_wire, EddyCurrentModel, EddyCurrentResult,
     EddyDiscretization,
 };
 pub use inductance::{coax_inductance, toroid_top_view, InductanceModel, InductanceResult};
+pub use microstrip::{microstrip, MicrostripModel, MicrostripResult};
 
 /// Segments of a full circle at fineness 1.
 pub(crate) const CIRCLE_SEGMENTS: f64 = 256.0;
