@@ -12,21 +12,33 @@
 //! P1 field J = σ·(u − jω·A): |J| by the degree-4 rule [`crate::fe::TRI_QUAD_DEG4`], the loss
 //! density ½|J|²/σ exactly, so that Σ_t p_t·A_t equals the ohmic loss of the solve.
 //!
-//! **Decimation** ([`FieldMap::decimate`]) is merge-free: a map on a mesh that was refined
-//! uniformly ([`crate::mesh::Mesh::refine_uniform`], each triangle split into four children
-//! 4t … 4t + 3) is mapped back onto the coarser parent mesh, the parent value being the
-//! area-weighted mean of its four children (the integral over the children is kept). No
-//! triangle is merged geometrically, so region boundaries stay exact. Near curved boundaries
-//! ([`crate::mesh::Mesh::refine_uniform_on_circles`]) the children's midpoints lie on the
-//! circle, so the straight parent misses the chord sag and [`FieldMap::integral`] of the
-//! decimated map differs from the fine one by about that area fraction (≈ 1e-3 for a skin
-//! layer on a 128-segment circle): fine for display, not for loss extraction.
+//! **Nodal values** ([`NodalField`]): the P1 potential itself, one value per vertex (A_z,
+//! φ), with contour lines ([`NodalField::iso_lines`]; contours of A_z are flux lines).
+//! [`FieldMaps`] pairs both maps of one solve.
+//!
+//! **Decimation** ([`FieldMap::decimate`], [`NodalField::decimate`]) always returns at most
+//! the cap: a map on a mesh that was refined uniformly ([`crate::mesh::Mesh::refine_uniform`],
+//! each triangle split into four children 4t … 4t + 3) is first mapped back onto the coarser
+//! parent mesh, the parent value being the area-weighted mean of its four children; if the
+//! base mesh still exceeds the cap, its shortest edges are collapsed with region borders kept
+//! where possible (see `crate::decimate`). Near curved boundaries
+//! ([`crate::mesh::Mesh::refine_uniform_on_circles`]) the straight parent misses the chord sag
+//! (≈ 1e-3 of a skin layer on a 128-segment circle): fine for display, not for loss
+//! extraction. After an edge collapse a coarse triangle carries the mean of fine triangles
+//! whose total area differs from its own (it took over collapsed neighbours), so the plain
+//! remap misses the loss (busbar at 100 kHz: −1.3 % at a cap of 10 000, +1.0 % at 3 000,
+//! +16 % at 500); the loss density is therefore rescaled by one factor per region so that
+//! the loss of the decimated map equals the fine one. That equality holds by construction
+//! and is no accuracy statement: a decimated map is for display only, losses (W/m) are
+//! taken from the solve or the undecimated map.
 //!
 //! Reference: Brenner & Scott, *The Mathematical Theory of Finite Element Methods*, 3rd ed.,
 //! Springer 2008, §0.4 (P1 gradients are constant per element).
 
 use jouleon_core::{Error, Result};
 
+use crate::decimate::coarsen;
+pub use crate::decimate::MIN_DECIMATE_TRIANGLES;
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
@@ -183,90 +195,325 @@ impl FieldMap {
             .sum()
     }
 
-    /// The map on the coarsest available mesh level with at most `max_triangles` triangles:
-    /// merges the four children of every parent triangle (area-weighted mean value) for one
-    /// refinement level after the other ([`FieldMap::refinement_levels`] levels are available).
-    /// If even the base mesh has more than `max_triangles` triangles, the base-mesh map is
-    /// returned (decimation never changes the geometry of the base mesh). The integral is kept
-    /// exactly only on straight-edged parents; see the module docs for curved boundaries.
+    /// The map on a mesh with at most `max_triangles` triangles, for display. One rule for
+    /// every caller (app, tools): first the uniform refinement levels are undone one after
+    /// the other (the four children of every parent are merged, area-weighted mean value);
+    /// if even the base mesh has more than `max_triangles` triangles, its shortest edges are
+    /// collapsed until the cap is met (region borders keep their shape as long as the cap
+    /// allows it; see `crate::decimate`). The result always has at most `max_triangles`
+    /// triangles; a map already within the cap is returned unchanged.
     ///
-    /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, a map whose triangles do not
-    /// have the child structure of a uniform refinement for the claimed levels.
+    /// Values are area-weighted means of the fine triangles each coarse triangle stands for
+    /// (un-refinement alone keeps the integral up to the chord sag of curved borders, see
+    /// the module docs). If edges were collapsed, the values of a
+    /// [`FieldQuantity::LossDensity`] map are then scaled per region so that
+    /// [`FieldMap::integral`] per region (the loss, W/m) equals the fine loss that went to
+    /// that region's coarse triangles (a coarse triangle covers a different area than the
+    /// fine triangles merged into it); the total loss is kept to rounding by construction.
+    /// Local values are then off by that factor (busbar at 100 kHz: within 5 % at a cap of
+    /// 10 000, 11 % at 3 000, up to about 2 below 1 000). The decimated map is for display; take
+    /// losses from the solve or the undecimated map.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, or below
+    /// [`MIN_DECIMATE_TRIANGLES`] (64) for a map with more triangles than that; a map whose
+    /// triangles do not have the child structure of a uniform refinement for the claimed
+    /// levels; a cap the edge collapse cannot meet (not seen for caps ≥ 64 on the templates).
     pub fn decimate(&self, max_triangles: usize) -> Result<FieldMap> {
         if max_triangles == 0 {
             return Err(Error::InvalidParameter(
                 "max_triangles must be at least 1".into(),
             ));
         }
-        let mut map = self.clone();
-        while map.triangles.len() > max_triangles && map.refinement_levels > 0 {
-            map = map.coarsen_once()?;
+        if self.triangles.len() <= max_triangles {
+            return Ok(self.clone());
+        }
+        let c = coarsen(
+            &self.nodes,
+            &self.triangles,
+            &self.region_of_triangle,
+            self.refinement_levels,
+            max_triangles,
+        )?;
+        let nc = c.triangles.len();
+        let mut sum = vec![0.0; nc];
+        let mut area = vec![0.0; nc];
+        for (t, &o) in c.owner.iter().enumerate() {
+            let a = self.triangle_area(t);
+            sum[o] += a * self.values[t];
+            area[o] += a;
+        }
+        let mut values: Vec<f64> = (0..nc)
+            .map(|p| if area[p] > 0.0 { sum[p] / area[p] } else { 0.0 })
+            .collect();
+        let mut map = Self::from_parts(
+            c.nodes,
+            c.triangles,
+            values.clone(),
+            self.quantity,
+            c.regions,
+            c.levels,
+        )?;
+        if self.quantity == FieldQuantity::LossDensity && c.collapsed {
+            // Per-region integral of the fine and of the coarse map.
+            let mut fine: Vec<(RegionId, f64, f64)> = Vec::new();
+            let slot = |r: RegionId, fine: &mut Vec<(RegionId, f64, f64)>| match fine
+                .iter()
+                .position(|e| e.0 == r)
+            {
+                Some(i) => i,
+                None => {
+                    fine.push((r, 0.0, 0.0));
+                    fine.len() - 1
+                }
+            };
+            // The fine loss is counted in the region of the coarse triangle it went to.
+            for (t, &o) in c.owner.iter().enumerate() {
+                let i = slot(map.region_of_triangle[o], &mut fine);
+                fine[i].1 += self.values[t] * self.triangle_area(t);
+            }
+            for (p, &v) in values.iter().enumerate() {
+                let i = slot(map.region_of_triangle[p], &mut fine);
+                fine[i].2 += v * map.triangle_area(p);
+            }
+            for (p, v) in values.iter_mut().enumerate() {
+                let i = slot(map.region_of_triangle[p], &mut fine);
+                let (_, f, c) = fine[i];
+                if c > 0.0 && f.is_finite() {
+                    *v *= f / c;
+                }
+            }
+            map = Self::from_parts(
+                map.nodes,
+                map.triangles,
+                values,
+                self.quantity,
+                map.region_of_triangle,
+                map.refinement_levels,
+            )?;
         }
         Ok(map)
     }
+}
 
-    /// One level of [`FieldMap::decimate`]: parent triangle p has the children 4p … 4p + 3
-    /// [a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca] (the order of
-    /// [`Mesh::refine_uniform`]); the parent vertices a, b, c are the old vertices, which keep
-    /// their indices 0 … n0 − 1.
-    fn coarsen_once(&self) -> Result<FieldMap> {
-        let nt = self.triangles.len();
-        let bad = || {
-            Error::InvalidParameter(
-                "field map: the triangles are not a uniform refinement of a coarser mesh".into(),
-            )
-        };
-        if !nt.is_multiple_of(4) {
-            return Err(bad());
+/// A potential on a triangle mesh, one value per vertex (P1): A_z of magnetostatics (its
+/// contours are flux lines), φ of electrostatics and current flow. Same mesh data as a
+/// [`FieldMap`] of the same solve; [`NodalField::decimate`] follows the same rule as
+/// [`FieldMap::decimate`] and gives the same coarse mesh for the same cap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodalField {
+    /// Vertex coordinates in m (planar x, y).
+    pub nodes: Vec<Point2>,
+    /// Triangles as indices into `nodes`.
+    pub triangles: Vec<[u32; 3]>,
+    /// One value per vertex in [`NodalField::unit`].
+    pub values: Vec<f64>,
+    /// The quantity of `values` ([`FieldQuantity::VectorPotential`] or
+    /// [`FieldQuantity::Potential`]).
+    pub quantity: FieldQuantity,
+    /// SI unit of `values` (same as `quantity.unit()`).
+    pub unit: String,
+    /// Smallest value (unit of `values`).
+    pub min: f64,
+    /// Largest value (unit of `values`).
+    pub max: f64,
+    /// Region of every triangle.
+    pub region_of_triangle: Vec<RegionId>,
+    /// Uniform refinement levels above the base mesh, as [`FieldMap::refinement_levels`].
+    pub refinement_levels: u32,
+}
+
+/// One contour level of a [`NodalField`]: straight segments, one per crossed triangle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IsoLine {
+    /// The contour value (unit of the nodal field).
+    pub level: f64,
+    /// Segments (start, end) in m; the segments of neighbouring triangles meet at the shared
+    /// edge, so they form the polylines of the contour.
+    pub segments: Vec<[Point2; 2]>,
+}
+
+impl NodalField {
+    /// Field of the per-vertex `values` (unit of `quantity`, a potential) on `mesh`;
+    /// `refinement_levels` as in [`FieldMap::new`].
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a quantity that is not a potential, `values` not
+    /// one finite value per vertex, an empty mesh, more than `u32::MAX` vertices.
+    pub fn new(
+        mesh: &Mesh,
+        quantity: FieldQuantity,
+        values: Vec<f64>,
+        refinement_levels: u32,
+    ) -> Result<Self> {
+        if !matches!(
+            quantity,
+            FieldQuantity::VectorPotential | FieldQuantity::Potential
+        ) {
+            return Err(Error::InvalidParameter(format!(
+                "nodal fields are potentials (VectorPotential or Potential), got {quantity:?}"
+            )));
         }
-        let np = nt / 4;
-        let mut triangles = Vec::with_capacity(np);
-        let mut values = Vec::with_capacity(np);
-        let mut regions = Vec::with_capacity(np);
-        let mut n0 = 0u32;
-        for p in 0..np {
-            let c = &self.triangles[4 * p..4 * p + 4];
-            let (a, ab, ca) = (c[0][0], c[0][1], c[0][2]);
-            let (b, bc) = (c[1][1], c[1][2]);
-            let cc = c[2][2];
-            if c[1][0] != ab || c[2][0] != ca || c[2][1] != bc || c[3] != [ab, bc, ca] {
-                return Err(bad());
-            }
-            let region = self.region_of_triangle[4 * p];
-            if (1..4).any(|k| self.region_of_triangle[4 * p + k] != region) {
-                return Err(bad());
-            }
-            let mut area = 0.0;
-            let mut sum = 0.0;
-            for k in 0..4 {
-                let ak = self.triangle_area(4 * p + k);
-                area += ak;
-                sum += ak * self.values[4 * p + k];
-            }
-            n0 = n0.max(a).max(b).max(cc);
-            triangles.push([a, b, cc]);
-            values.push(if area > 0.0 { sum / area } else { 0.0 });
-            regions.push(region);
+        if mesh.triangles.is_empty() || u32::try_from(mesh.vertices.len()).is_err() {
+            return Err(Error::InvalidParameter(
+                "nodal field needs a non-empty mesh with at most u32::MAX vertices".into(),
+            ));
         }
-        let n0 = n0 as usize + 1;
-        // Midpoints are numbered after the old vertices.
-        if triangles.iter().flatten().any(|&i| (i as usize) >= n0)
-            || self
-                .triangles
-                .iter()
-                .flatten()
-                .any(|&i| (i as usize) >= self.nodes.len())
-        {
-            return Err(bad());
+        if values.len() != mesh.vertices.len() {
+            return Err(Error::InvalidParameter(format!(
+                "nodal field has {} values, the mesh {} vertices",
+                values.len(),
+                mesh.vertices.len()
+            )));
         }
         Self::from_parts(
-            self.nodes[..n0].to_vec(),
+            mesh.vertices.clone(),
+            mesh.triangles.iter().map(|t| t.map(|i| i as u32)).collect(),
+            values,
+            quantity,
+            mesh.triangle_regions.clone(),
+            refinement_levels,
+        )
+    }
+
+    fn from_parts(
+        nodes: Vec<Point2>,
+        triangles: Vec<[u32; 3]>,
+        values: Vec<f64>,
+        quantity: FieldQuantity,
+        region_of_triangle: Vec<RegionId>,
+        refinement_levels: u32,
+    ) -> Result<Self> {
+        if let Some((v, x)) = values.iter().enumerate().find(|(_, x)| !x.is_finite()) {
+            return Err(Error::InvalidParameter(format!(
+                "nodal value of vertex {v} is not finite: {x}"
+            )));
+        }
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Ok(Self {
+            nodes,
             triangles,
             values,
+            quantity,
+            unit: quantity.unit().to_string(),
+            min,
+            max,
+            region_of_triangle,
+            refinement_levels,
+        })
+    }
+
+    /// The field on the coarse mesh of [`FieldMap::decimate`] with the same cap (at most
+    /// `max_triangles` triangles); the coarse vertices are fine vertices and keep their
+    /// values.
+    ///
+    /// Errors: as [`FieldMap::decimate`].
+    pub fn decimate(&self, max_triangles: usize) -> Result<NodalField> {
+        if max_triangles == 0 {
+            return Err(Error::InvalidParameter(
+                "max_triangles must be at least 1".into(),
+            ));
+        }
+        if self.triangles.len() <= max_triangles {
+            return Ok(self.clone());
+        }
+        let c = coarsen(
+            &self.nodes,
+            &self.triangles,
+            &self.region_of_triangle,
+            self.refinement_levels,
+            max_triangles,
+        )?;
+        let values = c.vertex_source.iter().map(|&v| self.values[v]).collect();
+        Self::from_parts(
+            c.nodes,
+            c.triangles,
+            values,
             self.quantity,
-            regions,
-            self.refinement_levels - 1,
+            c.regions,
+            c.levels,
         )
+    }
+
+    /// `n` contour levels evenly spaced strictly inside [min, max]:
+    /// min + (max − min)·k/(n + 1), k = 1 … n (unit of the values; empty for n = 0 or a
+    /// constant field).
+    pub fn iso_levels(&self, n: usize) -> Vec<f64> {
+        if self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return Vec::new();
+        }
+        (1..=n)
+            .map(|k| self.min + (self.max - self.min) * k as f64 / (n as f64 + 1.0))
+            .collect()
+    }
+
+    /// Contours of the P1 field at the given `levels` (unit of the values): on every triangle
+    /// the exact zero set of the linear interpolant minus the level, a straight segment
+    /// between the two edge crossings (a vertex equal to the level counts as above it, so
+    /// every triangle has 0 or 2 crossings). For [`FieldQuantity::VectorPotential`] the
+    /// contours are the flux lines (B is tangential to A_z = const), equally spaced levels
+    /// carry equal flux per unit length between them.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a non-finite level.
+    pub fn iso_lines(&self, levels: &[f64]) -> Result<Vec<IsoLine>> {
+        if let Some(l) = levels.iter().find(|l| !l.is_finite()) {
+            return Err(Error::InvalidParameter(format!(
+                "contour level must be finite, got {l}"
+            )));
+        }
+        Ok(levels
+            .iter()
+            .map(|&level| {
+                let mut segments = Vec::new();
+                for tri in &self.triangles {
+                    let v = tri.map(|i| self.values[i as usize]);
+                    let p = tri.map(|i| self.nodes[i as usize]);
+                    let mut cut = [Point2::new(0.0, 0.0); 2];
+                    let mut n = 0;
+                    for i in 0..3 {
+                        let j = (i + 1) % 3;
+                        if (v[i] >= level) != (v[j] >= level) && n < 2 {
+                            let s = (level - v[i]) / (v[j] - v[i]);
+                            cut[n] = Point2::new(
+                                p[i].x + s * (p[j].x - p[i].x),
+                                p[i].y + s * (p[j].y - p[i].y),
+                            );
+                            n += 1;
+                        }
+                    }
+                    if n == 2 {
+                        segments.push(cut);
+                    }
+                }
+                IsoLine { level, segments }
+            })
+            .collect())
+    }
+}
+
+/// A per-triangle field map and the nodal potential of the same solve on the same mesh
+/// (both decimated with the same cap), as the templates' `field_map_observed` return them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldMaps {
+    /// The requested per-triangle quantity.
+    pub map: FieldMap,
+    /// The nodal potential of the solve (A_z in Wb/m or φ in V); for eddy currents the
+    /// instantaneous Re(Â)·I at ωt = 0 in Wb/m.
+    pub nodal: NodalField,
+}
+
+impl FieldMaps {
+    /// Both maps decimated with the cap `max_triangles` (see [`FieldMap::decimate`]); `None`
+    /// keeps them.
+    ///
+    /// Errors: as [`FieldMap::decimate`].
+    pub fn decimated(self, max_triangles: Option<usize>) -> Result<Self> {
+        match max_triangles {
+            Some(n) => Ok(Self {
+                map: self.map.decimate(n)?,
+                nodal: self.nodal.decimate(n)?,
+            }),
+            None => Ok(self),
+        }
     }
 }
 
@@ -493,8 +740,33 @@ mod tests {
         assert_eq!(coarse.region_of_triangle, base.triangle_regions);
         assert!((coarse.integral() / map.integral() - 1.0).abs() < 1e-12);
         assert!(coarse.min >= map.min && coarse.max <= map.max);
-        // No level left: the base map is returned; a fake level count is an error.
-        assert_eq!(coarse.decimate(1).unwrap(), coarse);
+        // No level left (the fine map taken as a base mesh): its edges are collapsed, the
+        // cap holds and the loss is kept; a cap below the minimum is an error.
+        let flat = FieldMap {
+            refinement_levels: 0,
+            ..map.clone()
+        };
+        assert!(flat.triangles.len() > 2 * MIN_DECIMATE_TRIANGLES);
+        assert!(flat.decimate(MIN_DECIMATE_TRIANGLES - 1).is_err());
+        for cap in [flat.triangles.len() / 2, MIN_DECIMATE_TRIANGLES] {
+            let c = flat.decimate(cap).unwrap();
+            assert!(c.triangles.len() <= cap, "cap {cap}: {}", c.triangles.len());
+            assert_eq!(c.refinement_levels, 0);
+            assert!((c.integral() / map.integral() - 1.0).abs() < 1e-12);
+            assert!((0..c.triangles.len()).all(|t| c.triangle_area(t) > 0.0));
+            // Straight region borders keep the area of both unit squares.
+            for r in [RegionId(0), RegionId(1)] {
+                let area: f64 = (0..c.triangles.len())
+                    .filter(|&t| c.region_of_triangle[t] == r)
+                    .map(|t| c.triangle_area(t))
+                    .sum();
+                assert!(
+                    (area - 1.0).abs() < 1e-12,
+                    "cap {cap}: region {r:?} area {area}"
+                );
+            }
+        }
+        assert_eq!(coarse.decimate(coarse.triangles.len()).unwrap(), coarse);
         let fake = FieldMap {
             refinement_levels: 1,
             ..coarse.clone()

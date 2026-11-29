@@ -3,10 +3,13 @@
 use jouleon_core::{Error, Result};
 
 use super::{circle_segments, mesh_options, positive};
-use crate::current_flow::{potential, resistance, CurrentFlowProblem, CurrentFlowResult};
-use crate::field_map::{current_flow_field_map, FieldMap, FieldQuantity};
+use crate::current_flow::{
+    potential, potential_tracked, resistance, CurrentFlowProblem, CurrentFlowResult,
+};
+use crate::field_map::{current_flow_field_map, FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
+use crate::observe::{Observer, Tracker};
 
 /// A ready-to-solve current-flow model: a conducting sheet of thickness `length_z` with two
 /// electrodes on its boundary.
@@ -92,6 +95,48 @@ impl CurrentFlowModel {
             Some(n) => map.decimate(n),
             None => Ok(map),
         }
+    }
+
+    /// As [`CurrentFlowModel::field_map`] with a progress observer ([`crate::observe`], called inside the CG
+    /// solve; [`crate::observe::Control::Stop`] → [`Error::Cancelled`]), returning the map
+    /// together with the nodal potential φ in V ([`NodalField`]), both decimated with the same cap.
+    ///
+    /// Errors: those of [`CurrentFlowModel::field_map`], plus [`Error::Cancelled`].
+    pub fn field_map_observed(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+        observer: Observer<'_>,
+    ) -> Result<FieldMaps> {
+        let ModelKind::Planar { length_z } = self.geometry.kind else {
+            return Err(Error::InvalidParameter(
+                "current flow needs a planar model".into(),
+            ));
+        };
+        let mut t = Tracker::new(observer, 1);
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        t.report(0.0, 0)?;
+        let [e0, e1] = self.electrodes.map(|(a, b)| on_segment(&mesh, a, b));
+        let phi = potential_tracked(
+            &CurrentFlowProblem {
+                mesh: &mesh,
+                sigma: &self.sigma,
+                thickness: length_z,
+                electrodes: [&e0, &e1],
+            },
+            voltage,
+            &mut t,
+        )?;
+        let maps = FieldMaps {
+            map: current_flow_field_map(&mesh, &self.sigma, &phi, quantity, refinements)?,
+            nodal: NodalField::new(&mesh, FieldQuantity::Potential, phi, refinements)?,
+        }
+        .decimated(max_triangles)?;
+        t.finish()?;
+        Ok(maps)
     }
 }
 

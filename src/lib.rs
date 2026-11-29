@@ -24,14 +24,18 @@
 //!   toroid top view, round wire, tube, slot conductor, two wires, foil winding, busbar) with a
 //!   mesh fineness that re-samples curved boundaries at every level; R_ac(f) sweeps
 //!   ([`templates::rac_sweep`], P5-FEM-09).
-//! - [`field_map`]: per-triangle field maps for display (|J|, loss density, |B|, A_z, |E|, φ)
-//!   with merge-free decimation onto coarser refinement levels (P5-FEM-09).
+//! - [`field_map`]: per-triangle field maps for display (|J|, loss density, |B|, A_z, |E|, φ),
+//!   nodal potentials with iso-lines (flux lines of A_z) and decimation that always meets the
+//!   display cap (un-refinement, then edge collapse; P5-FEM-09, BETA-FEM-01).
+//! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
+//!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
 pub mod axisymmetric;
 pub mod constants;
 pub mod current_flow;
+pub(crate) mod decimate;
 pub mod eddy;
 pub mod electrostatics;
 pub mod fe;
@@ -39,14 +43,16 @@ pub mod field_map;
 pub mod geometry;
 pub mod magnetostatics;
 pub mod mesh;
+pub mod observe;
 pub mod poisson;
 pub mod sparse;
 pub mod templates;
 pub mod verification;
 
-pub use field_map::{FieldMap, FieldQuantity};
+pub use field_map::{FieldMap, FieldMaps, FieldQuantity, IsoLine, NodalField};
 pub use geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 pub use mesh::{mesh_geometry, Mesh, MeshOptions};
+pub use observe::{Control, SolveProgress};
 pub use verification::{
     laplace_manufactured_study, richardson_halving, ConvergenceLevel, ConvergenceStudy,
     RichardsonEstimate,

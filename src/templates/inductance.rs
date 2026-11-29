@@ -3,13 +3,15 @@
 use jouleon_core::Result;
 
 use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
-use crate::field_map::{magnetostatic_field_map, FieldMap, FieldQuantity};
+use crate::field_map::{magnetostatic_field_map, FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, RegionId};
+use crate::magnetostatics::vector_potential_tracked;
 use crate::magnetostatics::{
     coil_dc_resistance, inductance_matrix, vector_potential, Coil, CoilPart, InductanceMatrix,
     MagnetostaticProblem,
 };
 use crate::mesh::{mesh_geometry, MeshOptions};
+use crate::observe::{Observer, Tracker};
 
 /// A ready-to-solve magnetostatic model (planar).
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +121,42 @@ impl InductanceModel {
             Some(n) => map.decimate(n),
             None => Ok(map),
         }
+    }
+
+    /// As [`InductanceModel::field_map`] with a progress observer ([`crate::observe`], called inside the CG
+    /// solve; [`crate::observe::Control::Stop`] → [`jouleon_core::Error::Cancelled`]), returning the map
+    /// together with the nodal vector potential A_z in Wb/m ([`NodalField`], contours = flux lines), both decimated with the same cap.
+    ///
+    /// Errors: those of [`InductanceModel::field_map`], plus [`jouleon_core::Error::Cancelled`].
+    pub fn field_map_observed(
+        &self,
+        refinements: u32,
+        currents: &[f64],
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+        observer: Observer<'_>,
+    ) -> Result<FieldMaps> {
+        let mut t = Tracker::new(observer, 1);
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        t.report(0.0, 0)?;
+        let a = vector_potential_tracked(
+            &MagnetostaticProblem {
+                mesh: &mesh,
+                mu_r: &self.mu_r,
+                coils: &self.coils,
+                dirichlet: &self.dirichlet,
+            },
+            currents,
+            &mut t,
+        )?;
+        let maps = FieldMaps {
+            map: magnetostatic_field_map(&mesh, &a, quantity, refinements)?,
+            nodal: NodalField::new(&mesh, FieldQuantity::VectorPotential, a, refinements)?,
+        }
+        .decimated(max_triangles)?;
+        t.finish()?;
+        Ok(maps)
     }
 }
 

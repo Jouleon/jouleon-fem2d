@@ -31,9 +31,11 @@ use jouleon_core::{Error, Result};
 
 use super::{circle_segments, positive, MAX_STEINER_POINTS};
 use crate::constants::EPSILON_0;
+use crate::field_map::{electrostatic_field_map, FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
-use crate::poisson::{assemble_stiffness, solve_dirichlet};
+use crate::observe::{unobserved, Control, Observer, Tracker};
+use crate::poisson::{assemble_stiffness, solve_dirichlet_tracked};
 use crate::sparse::{CgOptions, CsrMatrix};
 
 /// Speed of light in vacuum c0 in m/s (exact, SI defining constant).
@@ -243,14 +245,38 @@ impl MicrostripModel {
     ///
     /// Errors: as [`MicrostripModel::solve`] and [`super::refine_uniform_on_circles`].
     pub fn solve_refined(&self, refinements: u32) -> Result<MicrostripResult> {
+        unobserved(1, |t| self.solve_tracked(refinements, t))
+    }
+
+    /// [`MicrostripModel::solve_refined`] with a progress observer ([`crate::observe`],
+    /// called inside both CG solves); [`crate::observe::Control::Stop`] ends the solve with
+    /// [`Error::Cancelled`].
+    ///
+    /// Errors: those of [`MicrostripModel::solve_refined`], plus [`Error::Cancelled`].
+    pub fn solve_refined_observed(
+        &self,
+        refinements: u32,
+        observer: Observer<'_>,
+    ) -> Result<MicrostripResult> {
+        let mut t = Tracker::new(observer, 1);
+        let r = self.solve_tracked(refinements, &mut t)?;
+        t.finish()?;
+        Ok(r)
+    }
+
+    /// The half-model mesh (x ≥ 0) after the built-in and `refinements` further uniform
+    /// refinements; its refinement level count above the quality mesh is
+    /// `refinements` + 1.
+    fn refined_mesh(&self, refinements: u32) -> Result<Mesh> {
         let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
-        let mesh = super::refine_uniform_on_circles(
-            &mesh,
-            &self.circles,
-            BUILT_IN_REFINEMENTS + refinements,
-        )?;
-        let c = self.half_charge(&mesh, self.eps_r)? * 2.0;
-        let c_air = self.half_charge(&mesh, 1.0)? * 2.0;
+        super::refine_uniform_on_circles(&mesh, &self.circles, BUILT_IN_REFINEMENTS + refinements)
+    }
+
+    fn solve_tracked(&self, refinements: u32, t: &mut Tracker<'_>) -> Result<MicrostripResult> {
+        let mesh = self.refined_mesh(refinements)?;
+        t.report(0.0, 0)?;
+        let c = t.part(0, 2, |t| self.half_charge(&mesh, self.eps_r, t))? * 2.0;
+        let c_air = t.part(1, 2, |t| self.half_charge(&mesh, 1.0, t))? * 2.0;
         Ok(MicrostripResult {
             c_f_per_m: c,
             c_air_f_per_m: c_air,
@@ -263,7 +289,78 @@ impl MicrostripModel {
 
     /// Charge per unit length (C/m) on the half strip at 1 V with substrate permittivity
     /// `eps_r`, by the residual method (as [`crate::electrostatics`]).
-    fn half_charge(&self, mesh: &Mesh, eps_r: f64) -> Result<f64> {
+    fn half_charge(&self, mesh: &Mesh, eps_r: f64, t: &mut Tracker<'_>) -> Result<f64> {
+        let (k, phi, strip) = self.half_potential(mesh, eps_r, t)?;
+        let r = k.mul_vec(&phi)?;
+        Ok(strip.iter().map(|&v| r[v]).sum())
+    }
+
+    /// Field map of the half model (quarter disk x ≥ 0, y ≥ 0; the line is symmetric about
+    /// x = 0) with the strip at `voltage` (V, finite) and the ground at 0 V, after
+    /// `refinements` uniform refinements (as [`MicrostripModel::solve_refined`]):
+    /// [`FieldQuantity::ElectricField`] |E| = |∇φ| in V/m (constant per triangle) or
+    /// [`FieldQuantity::Potential`] φ in V (triangle mean); with `max_triangles` decimated
+    /// for display ([`FieldMap::decimate`]). D = ε0·ε_r·E with ε_r of the substrate
+    /// (material 0) below y = h and 1 above.
+    ///
+    /// Errors: as [`MicrostripModel::solve_refined`], a non-finite voltage
+    /// ([`Error::InvalidParameter`]), errors of [`electrostatic_field_map`] and
+    /// [`FieldMap::decimate`].
+    pub fn field_map(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+    ) -> Result<FieldMap> {
+        let m =
+            self.field_map_observed(refinements, voltage, quantity, max_triangles, &mut |_| {
+                Control::Continue
+            })?;
+        Ok(m.map)
+    }
+
+    /// As [`MicrostripModel::field_map`] with a progress observer ([`crate::observe`];
+    /// [`Control::Stop`] → [`Error::Cancelled`]), returning the map together with the nodal
+    /// potential φ in V ([`NodalField`]), both decimated with the same cap.
+    ///
+    /// Errors: those of [`MicrostripModel::field_map`], plus [`Error::Cancelled`].
+    pub fn field_map_observed(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+        observer: Observer<'_>,
+    ) -> Result<FieldMaps> {
+        if !voltage.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "voltage must be finite, got {voltage} V"
+            )));
+        }
+        let mut t = Tracker::new(observer, 1);
+        let mesh = self.refined_mesh(refinements)?;
+        t.report(0.0, 0)?;
+        let (_, phi, _) = self.half_potential(&mesh, self.eps_r, &mut t)?;
+        let phi: Vec<f64> = phi.into_iter().map(|p| p * voltage).collect();
+        let levels = BUILT_IN_REFINEMENTS + refinements;
+        let maps = FieldMaps {
+            map: electrostatic_field_map(&mesh, &phi, quantity, levels)?,
+            nodal: NodalField::new(&mesh, FieldQuantity::Potential, phi, levels)?,
+        }
+        .decimated(max_triangles)?;
+        t.finish()?;
+        Ok(maps)
+    }
+
+    /// Stiffness matrix (with the Robin term), the potential at 1 V on the strip and the strip
+    /// vertices of the half model with substrate permittivity `eps_r`.
+    fn half_potential(
+        &self,
+        mesh: &Mesh,
+        eps_r: f64,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<(CsrMatrix, Vec<f64>, Vec<usize>)> {
         let (a, h, r_dom) = (0.5 * self.width, self.height, self.domain_radius);
         let eps = |m: MaterialId| EPSILON_0 * if m == MaterialId(0) { eps_r } else { 1.0 };
         let coeff: Vec<f64> = mesh.triangle_materials.iter().map(|&m| eps(m)).collect();
@@ -333,9 +430,15 @@ impl MicrostripModel {
             .chain(ground.iter().map(|_| 0.0))
             .collect();
         let n = mesh.vertices.len();
-        let phi = solve_dirichlet(&k, &vec![0.0; n], &fixed, &values, &CgOptions::default())?;
-        let r = k.mul_vec(&phi)?;
-        Ok(strip.iter().map(|&v| r[v]).sum())
+        let phi = solve_dirichlet_tracked(
+            &k,
+            &vec![0.0; n],
+            &fixed,
+            &values,
+            &CgOptions::default(),
+            tracker,
+        )?;
+        Ok((k, phi, strip))
     }
 }
 

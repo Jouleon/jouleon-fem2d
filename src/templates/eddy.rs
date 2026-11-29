@@ -23,12 +23,14 @@ use num_complex::Complex64;
 
 use super::{circle_segments, mesh_options, positive};
 use crate::eddy::{
-    eddy_field_map, skin_depth, solve_eddy_current, DirichletBoundary, EddyConductor,
-    EddyCurrentProblem, EddyCurrentSolution,
+    eddy_field_map, eddy_vector_potential, skin_depth, solve_eddy_current,
+    solve_eddy_current_tracked, DirichletBoundary, EddyConductor, EddyCurrentProblem,
+    EddyCurrentSolution,
 };
-use crate::field_map::{FieldMap, FieldQuantity};
+use crate::field_map::{FieldMap, FieldMaps, FieldQuantity};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
+use crate::observe::{unobserved, Control, Observer, Tracker};
 
 /// Maximum number of uniform refinements in [`EddyCurrentModel::solve`] (each one multiplies
 /// the number of triangles by 4).
@@ -433,7 +435,33 @@ impl EddyCurrentModel {
     /// [`solve_eddy_current`]; [`Error::InvalidParameter`] for `refinement` above
     /// [`MAX_REFINEMENT`].
     pub fn solve(&self, f: f64, refinement: u32) -> Result<EddyCurrentResult> {
-        let s = self.solve_full(f, refinement)?;
+        unobserved(1, |t| self.solve_tracked(f, refinement, t))
+    }
+
+    /// [`EddyCurrentModel::solve`] with a progress observer ([`crate::observe`]), called
+    /// inside the COCG solves; [`crate::observe::Control::Stop`] ends the solve with
+    /// [`Error::Cancelled`].
+    ///
+    /// Errors: those of [`EddyCurrentModel::solve`], plus [`Error::Cancelled`].
+    pub fn solve_observed(
+        &self,
+        f: f64,
+        refinement: u32,
+        observer: Observer<'_>,
+    ) -> Result<EddyCurrentResult> {
+        let mut t = Tracker::new(observer, 1);
+        let r = self.solve_tracked(f, refinement, &mut t)?;
+        t.finish()?;
+        Ok(r)
+    }
+
+    fn solve_tracked(
+        &self,
+        f: f64,
+        refinement: u32,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<EddyCurrentResult> {
+        let s = self.solve_full_tracked(f, refinement, tracker)?;
         Ok(EddyCurrentResult {
             f_hz: f,
             r_ohm_per_m: s.r_ohm_per_m,
@@ -473,15 +501,28 @@ impl EddyCurrentModel {
     ///
     /// Errors: as [`EddyCurrentModel::solve`].
     pub fn solve_full(&self, f: f64, refinement: u32) -> Result<EddyCurrentSolution> {
+        unobserved(1, |t| self.solve_full_tracked(f, refinement, t))
+    }
+
+    fn solve_full_tracked(
+        &self,
+        f: f64,
+        refinement: u32,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<EddyCurrentSolution> {
         let (mesh, d) = self.mesh_and_discretization(f, refinement)?;
-        solve_eddy_current(&EddyCurrentProblem {
-            mesh: &mesh,
-            mu_r: &d.mu_r,
-            sigma: &d.sigma,
-            conductors: &d.conductors,
-            dirichlet: &d.dirichlet,
-            frequency: f,
-        })
+        tracker.report(0.0, 0)?;
+        solve_eddy_current_tracked(
+            &EddyCurrentProblem {
+                mesh: &mesh,
+                mu_r: &d.mu_r,
+                sigma: &d.sigma,
+                conductors: &d.conductors,
+                dirichlet: &d.dirichlet,
+                frequency: f,
+            },
+            tracker,
+        )
     }
 
     /// Field map ([`crate::eddy::eddy_field_map`]) of the solution at frequency `f` (Hz) and
@@ -517,6 +558,43 @@ impl EddyCurrentModel {
             None => Ok(map),
         }
     }
+
+    /// As [`EddyCurrentModel::field_map`] with a progress observer ([`crate::observe`];
+    /// [`crate::observe::Control::Stop`] → [`Error::Cancelled`]), returning the map together
+    /// with the nodal vector potential Re(Â)·I at ωt = 0 in Wb/m
+    /// ([`crate::eddy::eddy_vector_potential`], contours = flux lines), both decimated with
+    /// the same cap.
+    ///
+    /// Errors: those of [`EddyCurrentModel::field_map`], plus [`Error::Cancelled`].
+    pub fn field_map_observed(
+        &self,
+        f: f64,
+        refinement: u32,
+        quantity: FieldQuantity,
+        current_peak: f64,
+        max_triangles: Option<usize>,
+        observer: Observer<'_>,
+    ) -> Result<FieldMaps> {
+        let mut t = Tracker::new(observer, 1);
+        let (mesh, d) = self.mesh_and_discretization(f, refinement)?;
+        t.report(0.0, 0)?;
+        let problem = EddyCurrentProblem {
+            mesh: &mesh,
+            mu_r: &d.mu_r,
+            sigma: &d.sigma,
+            conductors: &d.conductors,
+            dirichlet: &d.dirichlet,
+            frequency: f,
+        };
+        let s = solve_eddy_current_tracked(&problem, &mut t)?;
+        let maps = FieldMaps {
+            map: eddy_field_map(&problem, &s, quantity, current_peak, refinement)?,
+            nodal: eddy_vector_potential(&problem, &s, current_peak, refinement)?,
+        }
+        .decimated(max_triangles)?;
+        t.finish()?;
+        Ok(maps)
+    }
 }
 
 /// One point of an R_ac(f) sweep ([`rac_sweep`]), per unit length of the planar model.
@@ -547,6 +625,21 @@ pub fn rac_sweep(
     freqs: &[f64],
     refinement: u32,
 ) -> Result<Vec<RacPoint>> {
+    rac_sweep_observed(model, freqs, refinement, &mut |_| Control::Continue)
+}
+
+/// [`rac_sweep`] with a progress observer ([`crate::observe`]): one step per solve (step 0 is
+/// the DC solve, step k the k-th frequency of `freqs`), the observer is called at the start
+/// of every step and inside every COCG solve. [`Control::Stop`] ends the sweep at once with
+/// [`Error::Cancelled`]; the fraction is monotone from 0 to 1.
+///
+/// Errors: those of [`rac_sweep`], plus [`Error::Cancelled`].
+pub fn rac_sweep_observed(
+    model: &EddyCurrentModel,
+    freqs: &[f64],
+    refinement: u32,
+    observer: Observer<'_>,
+) -> Result<Vec<RacPoint>> {
     if freqs.is_empty() || freqs.len() > MAX_SWEEP_POINTS {
         return Err(Error::InvalidParameter(format!(
             "rac_sweep needs 1 to {MAX_SWEEP_POINTS} frequencies, got {}",
@@ -558,14 +651,18 @@ pub fn rac_sweep(
             "frequency must be finite and >= 0 Hz, got {f}"
         )));
     }
-    let dc = model.solve(0.0, refinement)?;
-    freqs
+    let mut t = Tracker::new(observer, freqs.len() + 1);
+    t.begin_step(0)?;
+    let dc = model.solve_tracked(0.0, refinement, &mut t)?;
+    let points = freqs
         .iter()
-        .map(|&f| {
+        .enumerate()
+        .map(|(k, &f)| {
+            t.begin_step(k + 1)?;
             let r = if f == 0.0 {
                 dc.clone()
             } else {
-                model.solve(f, refinement)?
+                model.solve_tracked(f, refinement, &mut t)?
             };
             Ok(RacPoint {
                 f_hz: f,
@@ -575,7 +672,9 @@ pub fn rac_sweep(
                 delta_skin_m: r.delta_skin_m,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    t.finish()?;
+    Ok(points)
 }
 
 /// Largest number of frequencies of one [`rac_sweep`].

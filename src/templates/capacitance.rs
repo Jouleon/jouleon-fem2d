@@ -3,12 +3,14 @@
 use jouleon_core::{Error, Result};
 
 use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
+use crate::electrostatics::potential_tracked;
 use crate::electrostatics::{
     capacitance_matrix, potential, CapacitanceMatrix, ElectrostaticProblem,
 };
-use crate::field_map::{electrostatic_field_map, FieldMap, FieldQuantity};
+use crate::field_map::{electrostatic_field_map, FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, MeshOptions};
+use crate::observe::{Observer, Tracker};
 
 /// A ready-to-solve electrostatic model (planar, per unit length).
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +87,42 @@ impl CapacitanceModel {
             Some(n) => map.decimate(n),
             None => Ok(map),
         }
+    }
+
+    /// As [`CapacitanceModel::field_map`] with a progress observer ([`crate::observe`], called inside the CG
+    /// solve; [`crate::observe::Control::Stop`] → [`Error::Cancelled`]), returning the map
+    /// together with the nodal potential φ in V ([`NodalField`]), both decimated with the same cap.
+    ///
+    /// Errors: those of [`CapacitanceModel::field_map`], plus [`Error::Cancelled`].
+    pub fn field_map_observed(
+        &self,
+        refinements: u32,
+        voltages: &[f64],
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+        observer: Observer<'_>,
+    ) -> Result<FieldMaps> {
+        let mut t = Tracker::new(observer, 1);
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        t.report(0.0, 0)?;
+        let phi = potential_tracked(
+            &ElectrostaticProblem {
+                mesh: &mesh,
+                eps_r: &self.eps_r,
+                conductors: &self.conductors,
+                ground: &self.ground,
+            },
+            voltages,
+            &mut t,
+        )?;
+        let maps = FieldMaps {
+            map: electrostatic_field_map(&mesh, &phi, quantity, refinements)?,
+            nodal: NodalField::new(&mesh, FieldQuantity::Potential, phi, refinements)?,
+        }
+        .decimated(max_triangles)?;
+        t.finish()?;
+        Ok(maps)
     }
 }
 
