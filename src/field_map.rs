@@ -199,8 +199,9 @@ impl FieldMap {
     ///
     /// Values are area-weighted means of the fine triangles each coarse triangle stands for.
     /// For [`FieldQuantity::LossDensity`] the values of every region are then scaled so that
-    /// [`FieldMap::integral`] per region (the loss, W/m) equals that of the fine map (the
-    /// coarse triangles of curved or collapsed borders cover a slightly different area).
+    /// [`FieldMap::integral`] per region (the loss, W/m) equals the fine loss that went to
+    /// that region's coarse triangles (the coarse triangles of curved or collapsed borders
+    /// cover a slightly different area); the total loss is kept to rounding.
     ///
     /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, a map whose triangles do not
     /// have the child structure of a uniform refinement for the claimed levels, a cap too
@@ -253,13 +254,14 @@ impl FieldMap {
                     fine.len() - 1
                 }
             };
-            for t in 0..self.triangles.len() {
-                let i = slot(self.region_of_triangle[t], &mut fine);
+            // The fine loss is counted in the region of the coarse triangle it went to.
+            for (t, &o) in c.owner.iter().enumerate() {
+                let i = slot(map.region_of_triangle[o], &mut fine);
                 fine[i].1 += self.values[t] * self.triangle_area(t);
             }
-            for p in 0..nc {
+            for (p, &v) in values.iter().enumerate() {
                 let i = slot(map.region_of_triangle[p], &mut fine);
-                fine[i].2 += values[p] * map.triangle_area(p);
+                fine[i].2 += v * map.triangle_area(p);
             }
             for (p, v) in values.iter_mut().enumerate() {
                 let i = slot(map.region_of_triangle[p], &mut fine);
@@ -424,7 +426,7 @@ impl NodalField {
     /// min + (max − min)·k/(n + 1), k = 1 … n (unit of the values; empty for n = 0 or a
     /// constant field).
     pub fn iso_levels(&self, n: usize) -> Vec<f64> {
-        if !(self.max > self.min) {
+        if self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
             return Vec::new();
         }
         (1..=n)

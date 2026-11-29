@@ -265,11 +265,11 @@ impl State<'_> {
                 let (ax, ay, bx, by) = (a.x - p.x, a.y - p.y, b.x - p.x, b.y - p.y);
                 let cos = (ax * bx + ay * by) / (ax.hypot(ay) * bx.hypot(by));
                 let limit_deg: f64 = match stage {
-                    0 => 1.0,
-                    1 => 15.0,
+                    0 => 3.0,
+                    1 => 20.0,
                     _ => 180.0,
                 };
-                if stage < 2 && !(cos <= -limit_deg.to_radians().cos()) {
+                if stage < 2 && (cos.is_nan() || cos > -limit_deg.to_radians().cos()) {
                     return false;
                 }
             }
@@ -284,7 +284,7 @@ impl State<'_> {
             let new = self.tri[t].map(|w| if w == v { pu } else { self.nodes[w] });
             let a_old = self.orient * signed_area(old[0], old[1], old[2]);
             let a_new = self.orient * signed_area(new[0], new[1], new[2]);
-            if !(a_new > 1e-12 * a_old.abs()) {
+            if a_new.is_nan() || a_new <= 1e-12 * a_old.abs() {
                 return false;
             }
             if stage < 2 {
@@ -355,6 +355,9 @@ impl State<'_> {
     }
 }
 
+/// Coarse triangles, their regions and the coarse triangle of every input triangle.
+type Collapsed = (Vec<[u32; 3]>, Vec<RegionId>, Vec<usize>);
+
 /// Edge collapse down to at most `cap` triangles. Returns the coarse triangles (old vertex
 /// indices), their regions and the coarse triangle of every input triangle.
 fn collapse(
@@ -362,7 +365,7 @@ fn collapse(
     tris: &[[u32; 3]],
     regs: &[RegionId],
     cap: usize,
-) -> Result<(Vec<[u32; 3]>, Vec<RegionId>, Vec<usize>)> {
+) -> Result<Collapsed> {
     let nt = tris.len();
     let mut around = vec![Vec::new(); nodes.len()];
     let tri: Vec<[usize; 3]> = tris.iter().map(|t| t.map(|v| v as usize)).collect();
@@ -415,13 +418,10 @@ fn collapse(
             } else {
                 None
             };
-            if let Some(u) = applied {
+            if applied.is_some() {
                 done += 1;
                 locked[a] = true;
                 locked[b] = true;
-                for w in s.neighbours(u) {
-                    locked[w] = true;
-                }
             }
         }
         if done == 0 {
