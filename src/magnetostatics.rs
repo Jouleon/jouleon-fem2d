@@ -37,7 +37,8 @@ use crate::electrostatics::{dot, symmetrize};
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
 use crate::mesh::Mesh;
-use crate::poisson::{assemble_stiffness, solve_dirichlet};
+use crate::observe::{unobserved, Tracker};
+use crate::poisson::{assemble_stiffness, solve_dirichlet, solve_dirichlet_tracked};
 use crate::sparse::CgOptions;
 
 /// One series part of a coil: a conductor area with a number of turns and a direction.
@@ -242,6 +243,15 @@ fn setup(problem: &MagnetostaticProblem<'_>) -> Result<Setup> {
 /// Errors ([`Error::InvalidParameter`]): `currents` not one finite value per coil, the errors
 /// of [`inductance_matrix`].
 pub fn vector_potential(problem: &MagnetostaticProblem<'_>, currents: &[f64]) -> Result<Vec<f64>> {
+    unobserved(1, |t| vector_potential_tracked(problem, currents, t))
+}
+
+/// As [`vector_potential`], reporting the CG iterations to `tracker`.
+pub(crate) fn vector_potential_tracked(
+    problem: &MagnetostaticProblem<'_>,
+    currents: &[f64],
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<f64>> {
     if currents.len() != problem.coils.len() || currents.iter().any(|c| !c.is_finite()) {
         return Err(Error::InvalidParameter(format!(
             "need one finite current in A per coil ({} coils), got {currents:?}",
@@ -256,12 +266,13 @@ pub fn vector_potential(problem: &MagnetostaticProblem<'_>, currents: &[f64]) ->
             *bv += i * gv;
         }
     }
-    solve_dirichlet(
+    solve_dirichlet_tracked(
         &k,
         &b,
         &fixed,
         &vec![0.0; fixed.len()],
         &CgOptions::default(),
+        tracker,
     )
 }
 

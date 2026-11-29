@@ -47,7 +47,8 @@ use crate::fe::{P1Element, TRI_QUAD_DEG4};
 use crate::field_map::{FieldMap, FieldQuantity};
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
-use crate::sparse::{solve_cocg, CgOptions, ComplexCsrMatrix};
+use crate::observe::{unobserved, Observer, Tracker};
+use crate::sparse::{solve_cocg_tracked, CgOptions, ComplexCsrMatrix};
 
 /// A solid conductor (one series part of the loop): a set of regions with one applied
 /// field u (V/m), carrying the loop current in +z (`positive`) or −z.
@@ -168,6 +169,28 @@ fn lookup(table: &[(MaterialId, f64)], m: MaterialId) -> Option<f64> {
 /// Dirichlet vertex. Errors of the solver ([`Error::SingularMatrix`],
 /// [`Error::NoConvergence`]).
 pub fn solve_eddy_current(problem: &EddyCurrentProblem<'_>) -> Result<EddyCurrentSolution> {
+    unobserved(1, |t| solve_eddy_current_tracked(problem, t))
+}
+
+/// [`solve_eddy_current`] with a progress observer ([`crate::observe`]), called inside every
+/// COCG solve (one per conductor); [`crate::observe::Control::Stop`] ends the solve with
+/// [`Error::Cancelled`].
+///
+/// Errors: those of [`solve_eddy_current`], plus [`Error::Cancelled`].
+pub fn solve_eddy_current_observed(
+    problem: &EddyCurrentProblem<'_>,
+    observer: Observer<'_>,
+) -> Result<EddyCurrentSolution> {
+    let mut t = Tracker::new(observer, 1);
+    let s = solve_eddy_current_tracked(problem, &mut t)?;
+    t.finish()?;
+    Ok(s)
+}
+
+pub(crate) fn solve_eddy_current_tracked(
+    problem: &EddyCurrentProblem<'_>,
+    tracker: &mut Tracker<'_>,
+) -> Result<EddyCurrentSolution> {
     let mesh = problem.mesh;
     let f = problem.frequency;
     if !(f >= 0.0 && f.is_finite()) {
@@ -330,9 +353,12 @@ pub fn solve_eddy_current(problem: &EddyCurrentProblem<'_>) -> Result<EddyCurren
     let zeros = vec![0.0; nf];
     let mut x: Vec<Vec<Complex64>> = Vec::with_capacity(nc);
     let mut iterations = 0;
-    for load in &loads {
+    for (k, load) in loads.iter().enumerate() {
         let b: Vec<f64> = free.iter().map(|&v| load[v]).collect();
-        let s = solve_cocg(&a_mat, &b, &zeros, &options)?;
+        let s = tracker.part(k, nc, |t| {
+            t.report(0.0, 0)?;
+            solve_cocg_tracked(&a_mat, &b, &zeros, &options, t)
+        })?;
         iterations += s.iterations;
         let mut full = vec![Complex64::new(0.0, 0.0); nv];
         for (fi, &v) in free.iter().enumerate() {

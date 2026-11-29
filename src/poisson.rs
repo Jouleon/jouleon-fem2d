@@ -18,7 +18,8 @@ use jouleon_core::{Error, Result};
 use crate::fe::{barycentric_point, P1Element, TRI_QUAD_DEG4};
 use crate::geometry::Point2;
 use crate::mesh::Mesh;
-use crate::sparse::{solve_cg, CgOptions, CsrMatrix};
+use crate::observe::{unobserved, Tracker};
+use crate::sparse::{solve_cg_tracked, CgOptions, CsrMatrix};
 
 /// Assembles the global P1 stiffness matrix of −∇·(k∇u) with the constant coefficient
 /// `coeff[t]` on triangle t (unit of the coefficient, e.g. F/m for ε). Size: number of vertices.
@@ -84,13 +85,25 @@ pub fn assemble_load(mesh: &Mesh, f: impl Fn(Point2) -> f64) -> Result<Vec<f64>>
 /// Errors: [`Error::InvalidParameter`] for size mismatches, an index out of range, a vertex
 /// fixed twice with different values or non-finite values; [`Error::SingularMatrix`] when no
 /// vertex is fixed (pure Neumann problem, the solution is not unique) or the reduced system is
-/// singular (a part of the mesh without a fixed vertex); errors of [`solve_cg`].
+/// singular (a part of the mesh without a fixed vertex); errors of [`crate::sparse::solve_cg`].
 pub fn solve_dirichlet(
     k: &CsrMatrix,
     b: &[f64],
     fixed: &[usize],
     values: &[f64],
     options: &CgOptions,
+) -> Result<Vec<f64>> {
+    unobserved(1, |t| solve_dirichlet_tracked(k, b, fixed, values, options, t))
+}
+
+/// As [`solve_dirichlet`], reporting the CG iterations to `tracker`.
+pub(crate) fn solve_dirichlet_tracked(
+    k: &CsrMatrix,
+    b: &[f64],
+    fixed: &[usize],
+    values: &[f64],
+    options: &CgOptions,
+    tracker: &mut Tracker<'_>,
 ) -> Result<Vec<f64>> {
     let n = k.size();
     if b.len() != n || fixed.len() != values.len() {
@@ -144,7 +157,7 @@ pub fn solve_dirichlet(
     }
     if !free.is_empty() {
         let kf = CsrMatrix::from_triplets(free.len(), triplets)?;
-        let uf = solve_cg(&kf, &rhs, options)?;
+        let uf = solve_cg_tracked(&kf, &rhs, options, tracker)?;
         for (fi, &i) in free.iter().enumerate() {
             u[i] = uf[fi];
         }

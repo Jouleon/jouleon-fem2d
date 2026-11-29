@@ -26,7 +26,8 @@ use jouleon_core::{Error, Result};
 use crate::constants::EPSILON_0;
 use crate::geometry::{MaterialId, RegionId};
 use crate::mesh::Mesh;
-use crate::poisson::{assemble_stiffness, solve_dirichlet};
+use crate::observe::{unobserved, Tracker};
+use crate::poisson::{assemble_stiffness, solve_dirichlet, solve_dirichlet_tracked};
 use crate::sparse::CgOptions;
 
 /// Electrostatic problem on a planar mesh.
@@ -204,6 +205,15 @@ fn setup(problem: &ElectrostaticProblem<'_>) -> Result<Setup> {
 /// Errors ([`Error::InvalidParameter`]): `voltages` not one finite value per conductor, the
 /// errors of [`capacitance_matrix`].
 pub fn potential(problem: &ElectrostaticProblem<'_>, voltages: &[f64]) -> Result<Vec<f64>> {
+    unobserved(1, |t| potential_tracked(problem, voltages, t))
+}
+
+/// As [`potential`], reporting the CG iterations to `tracker`.
+pub(crate) fn potential_tracked(
+    problem: &ElectrostaticProblem<'_>,
+    voltages: &[f64],
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<f64>> {
     if voltages.len() != problem.conductors.len() || voltages.iter().any(|v| !v.is_finite()) {
         return Err(Error::InvalidParameter(format!(
             "need one finite voltage in V per conductor ({} conductors), got {voltages:?}",
@@ -220,7 +230,14 @@ pub fn potential(problem: &ElectrostaticProblem<'_>, voltages: &[f64]) -> Result
             _ => 0.0,
         })
         .collect();
-    solve_dirichlet(&k, &vec![0.0; n], &fixed, &values, &CgOptions::default())
+    solve_dirichlet_tracked(
+        &k,
+        &vec![0.0; n],
+        &fixed,
+        &values,
+        &CgOptions::default(),
+        tracker,
+    )
 }
 
 pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {

@@ -21,7 +21,8 @@ use jouleon_core::{Error, Result};
 use crate::electrostatics::dot;
 use crate::geometry::MaterialId;
 use crate::mesh::Mesh;
-use crate::poisson::{assemble_stiffness, solve_dirichlet};
+use crate::observe::{unobserved, Tracker};
+use crate::poisson::{assemble_stiffness, solve_dirichlet_tracked};
 use crate::sparse::CgOptions;
 
 /// Stationary current-flow problem on a planar mesh.
@@ -58,7 +59,7 @@ pub struct CurrentFlowResult {
 /// σ not finite and > 0. [`Error::SingularMatrix`] when a part of the conductor touches no
 /// electrode or the electrodes are not connected (zero current); solver errors.
 pub fn resistance(problem: &CurrentFlowProblem<'_>) -> Result<CurrentFlowResult> {
-    let (k, phi) = solve_unit(problem)?;
+    let (k, phi) = unobserved(1, |t| solve_unit(problem, t))?;
     let [e0, _] = problem.electrodes;
     let n = problem.mesh.vertices.len();
     let r = k.mul_vec(&phi)?;
@@ -80,17 +81,29 @@ pub fn resistance(problem: &CurrentFlowProblem<'_>) -> Result<CurrentFlowResult>
 ///
 /// Errors: a non-finite voltage ([`Error::InvalidParameter`]), the errors of [`resistance`].
 pub fn potential(problem: &CurrentFlowProblem<'_>, voltage: f64) -> Result<Vec<f64>> {
+    unobserved(1, |t| potential_tracked(problem, voltage, t))
+}
+
+/// As [`potential`], reporting the CG iterations to `tracker`.
+pub(crate) fn potential_tracked(
+    problem: &CurrentFlowProblem<'_>,
+    voltage: f64,
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<f64>> {
     if !voltage.is_finite() {
         return Err(Error::InvalidParameter(format!(
             "voltage must be finite, got {voltage} V"
         )));
     }
-    let (_, phi) = solve_unit(problem)?;
+    let (_, phi) = solve_unit(problem, tracker)?;
     Ok(phi.into_iter().map(|p| voltage * p).collect())
 }
 
 /// Checks `problem`, assembles K and solves for electrode 0 at 1 V.
-fn solve_unit(problem: &CurrentFlowProblem<'_>) -> Result<(crate::sparse::CsrMatrix, Vec<f64>)> {
+fn solve_unit(
+    problem: &CurrentFlowProblem<'_>,
+    tracker: &mut Tracker<'_>,
+) -> Result<(crate::sparse::CsrMatrix, Vec<f64>)> {
     let mesh = problem.mesh;
     let t = problem.thickness;
     if !(t > 0.0 && t.is_finite()) {
@@ -144,7 +157,14 @@ fn solve_unit(problem: &CurrentFlowProblem<'_>) -> Result<(crate::sparse::CsrMat
         .map(|_| 1.0)
         .chain(e1.iter().map(|_| 0.0))
         .collect();
-    let phi = solve_dirichlet(&k, &vec![0.0; n], &fixed, &values, &CgOptions::default())?;
+    let phi = solve_dirichlet_tracked(
+        &k,
+        &vec![0.0; n],
+        &fixed,
+        &values,
+        &CgOptions::default(),
+        tracker,
+    )?;
     Ok((k, phi))
 }
 

@@ -39,6 +39,7 @@ pub mod field_map;
 pub mod geometry;
 pub mod magnetostatics;
 pub mod mesh;
+pub mod observe;
 pub mod poisson;
 pub mod sparse;
 pub mod templates;

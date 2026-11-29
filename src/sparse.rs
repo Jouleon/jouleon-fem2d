@@ -16,6 +16,8 @@
 
 use jouleon_core::{Error, Result};
 
+use crate::observe::{residual_fraction, unobserved, Observer, Tracker};
+
 /// Square sparse matrix in compressed sparse row format. Entries are in the unit of the
 /// assembled operator (e.g. S, F or 1/H for the stiffness matrices).
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +144,32 @@ impl Default for CgOptions {
 /// matrix is not positive definite); [`Error::NoConvergence`] when the tolerance is not
 /// reached within the iteration limit.
 pub fn solve_cg(a: &CsrMatrix, b: &[f64], options: &CgOptions) -> Result<Vec<f64>> {
+    unobserved(1, |t| solve_cg_tracked(a, b, options, t))
+}
+
+/// [`solve_cg`] with a progress observer, called once per iteration (see
+/// [`crate::observe`]); [`Control::Stop`](crate::observe::Control::Stop) ends the solve with
+/// [`Error::Cancelled`].
+///
+/// Errors: those of [`solve_cg`], plus [`Error::Cancelled`].
+pub fn solve_cg_observed(
+    a: &CsrMatrix,
+    b: &[f64],
+    options: &CgOptions,
+    observer: Observer<'_>,
+) -> Result<Vec<f64>> {
+    let mut t = Tracker::new(observer, 1);
+    let x = solve_cg_tracked(a, b, options, &mut t)?;
+    t.finish()?;
+    Ok(x)
+}
+
+pub(crate) fn solve_cg_tracked(
+    a: &CsrMatrix,
+    b: &[f64],
+    options: &CgOptions,
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<f64>> {
     let n = a.size();
     if b.len() != n {
         return Err(Error::InvalidParameter(format!(
@@ -182,7 +210,7 @@ pub fn solve_cg(a: &CsrMatrix, b: &[f64], options: &CgOptions) -> Result<Vec<f64
     let mut z: Vec<f64> = r.iter().zip(&inv_diag).map(|(r, d)| r * d).collect();
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
-    for _ in 0..max_iter {
+    for it in 1..=max_iter {
         let ap = a.mul_vec(&p)?;
         let pap = dot(&p, &ap);
         if pap.is_nan() || pap <= 0.0 {
@@ -193,9 +221,11 @@ pub fn solve_cg(a: &CsrMatrix, b: &[f64], options: &CgOptions) -> Result<Vec<f64
             x[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
         }
-        if dot(&r, &r).sqrt() <= tol {
+        let r_norm = dot(&r, &r).sqrt();
+        if r_norm <= tol {
             return Ok(x);
         }
+        tracker.report(residual_fraction(r_norm / b_norm, options.rel_tol), it)?;
         for i in 0..n {
             z[i] = r[i] * inv_diag[i];
         }
@@ -346,6 +376,34 @@ pub fn solve_cocg(
     b_im: &[f64],
     options: &CgOptions,
 ) -> Result<ComplexSolution> {
+    unobserved(1, |t| solve_cocg_tracked(a, b_re, b_im, options, t))
+}
+
+/// [`solve_cocg`] with a progress observer, called once per iteration (see
+/// [`crate::observe`]); [`Control::Stop`](crate::observe::Control::Stop) ends the solve with
+/// [`Error::Cancelled`].
+///
+/// Errors: those of [`solve_cocg`], plus [`Error::Cancelled`].
+pub fn solve_cocg_observed(
+    a: &ComplexCsrMatrix,
+    b_re: &[f64],
+    b_im: &[f64],
+    options: &CgOptions,
+    observer: Observer<'_>,
+) -> Result<ComplexSolution> {
+    let mut t = Tracker::new(observer, 1);
+    let x = solve_cocg_tracked(a, b_re, b_im, options, &mut t)?;
+    t.finish()?;
+    Ok(x)
+}
+
+pub(crate) fn solve_cocg_tracked(
+    a: &ComplexCsrMatrix,
+    b_re: &[f64],
+    b_im: &[f64],
+    options: &CgOptions,
+    tracker: &mut Tracker<'_>,
+) -> Result<ComplexSolution> {
     let n = a.size();
     if b_re.len() != n || b_im.len() != n {
         return Err(Error::InvalidParameter(format!(
@@ -419,13 +477,15 @@ pub fn solve_cocg(
             r_re[i] -= ar * q_re[i] - ai * q_im[i];
             r_im[i] -= ar * q_im[i] + ai * q_re[i];
         }
-        if norm2(&r_re, &r_im) <= tol2 {
+        let r2 = norm2(&r_re, &r_im);
+        if r2 <= tol2 {
             return Ok(ComplexSolution {
                 re: x_re,
                 im: x_im,
                 iterations: it,
             });
         }
+        tracker.report(residual_fraction(r2.sqrt() / b_norm, options.rel_tol), it)?;
         precondition(&r_re, &r_im, &mut z_re, &mut z_im);
         let rho_new = tdot(&r_re, &r_im, &z_re, &z_im);
         let (br, bi) = cdiv(rho_new, rho);
