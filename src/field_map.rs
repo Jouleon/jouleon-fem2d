@@ -24,9 +24,13 @@
 //! where possible (see `crate::decimate`). Near curved boundaries
 //! ([`crate::mesh::Mesh::refine_uniform_on_circles`]) the straight parent misses the chord sag
 //! (≈ 1e-3 of a skin layer on a 128-segment circle): fine for display, not for loss
-//! extraction. Coarse triangles from edge collapse cover the skin layer much less
-//! accurately, so after a collapse the loss density is rescaled per region so that the loss
-//! of the decimated map equals the fine one.
+//! extraction. After an edge collapse a coarse triangle carries the mean of fine triangles
+//! whose total area differs from its own (it took over collapsed neighbours), so the plain
+//! remap misses the loss (busbar at 100 kHz: −1.3 % at a cap of 10 000, +1.0 % at 3 000,
+//! +16 % at 500); the loss density is therefore rescaled by one factor per region so that
+//! the loss of the decimated map equals the fine one. That equality holds by construction
+//! and is no accuracy statement: a decimated map is for display only, losses (W/m) are
+//! taken from the solve or the undecimated map.
 //!
 //! Reference: Brenner & Scott, *The Mathematical Theory of Finite Element Methods*, 3rd ed.,
 //! Springer 2008, §0.4 (P1 gradients are constant per element).
@@ -204,8 +208,11 @@ impl FieldMap {
     /// the module docs). If edges were collapsed, the values of a
     /// [`FieldQuantity::LossDensity`] map are then scaled per region so that
     /// [`FieldMap::integral`] per region (the loss, W/m) equals the fine loss that went to
-    /// that region's coarse triangles (the coarse triangles of curved or collapsed borders
-    /// cover a slightly different area); the total loss is kept to rounding.
+    /// that region's coarse triangles (a coarse triangle covers a different area than the
+    /// fine triangles merged into it); the total loss is kept to rounding by construction.
+    /// Local values are then off by that factor (busbar at 100 kHz: within 5 % at a cap of
+    /// 10 000, 11 % at 3 000, up to about 2 below 1 000). The decimated map is for display; take
+    /// losses from the solve or the undecimated map.
     ///
     /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, or below
     /// [`MIN_DECIMATE_TRIANGLES`] (64) for a map with more triangles than that; a map whose

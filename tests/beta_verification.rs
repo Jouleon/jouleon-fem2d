@@ -7,8 +7,10 @@
 //! - flux lines: contours of A_z of a single round wire are the circles of the closed form
 //!   A(r) = μ0·I/(2π)·ln(r_return/r) outside and μ0·I/(2π)·(ln(r_return/a) + (1 − r²/a²)/2)
 //!   inside the wire (Ampère);
-//! - decimation: the default busbar map is brought below the display cap with the loss of the
-//!   full map, which itself equals ½·I²/(σ·w·t) at DC.
+//! - decimation: the default busbar map is brought below the display cap; the full map's loss
+//!   equals ½·I²/(σ·w·t) at DC. The decimated loss equals the full one by construction (per
+//!   region rescale); the independent checks are the bar cross-section, the plain mean remap
+//!   of the loss and of ∫|J| dA, and the size of the rescale factor.
 
 use std::f64::consts::PI;
 
@@ -290,8 +292,10 @@ fn busbar_map_is_decimated_below_the_cap_with_its_loss() {
             );
             assert_eq!(m.map.triangles, m.nodal.triangles);
             assert_eq!(m.map.nodes, m.nodal.nodes);
+            // Exact by construction after an edge collapse (per-region rescale), so this
+            // only guards the bookkeeping, not the accuracy of the coarse map.
             let rel = m.map.integral() / full - 1.0;
-            assert!(rel.abs() < 0.01, "cap {cap}: loss rel {rel}");
+            assert!(rel.abs() < 1e-9, "cap {cap}: loss rel {rel}");
             assert!((0..m.map.triangles.len()).all(|k| m.map.triangle_area(k) > 0.0));
             // The bar keeps its cross-section w·t up to the cap's border relaxation.
             let bar: f64 = (0..m.map.triangles.len())
@@ -304,14 +308,39 @@ fn busbar_map_is_decimated_below_the_cap_with_its_loss() {
                 m.map.triangles.len()
             );
             assert!(rel_area.abs() < 0.01, "cap {cap}: bar area rel {rel_area}");
-            // Without the loss rescaling (|J| is merged by area-weighted means only), the
-            // integral ∫|J| dA still stays within 1 % of the full map at display caps
-            // (observed −0.6 % at 10 000). At cap 500 the coarse triangles are thicker than
-            // the skin layer and the mean remap is 14 % off, which is why the loss density is
-            // rescaled per region.
             if f == 0.0 || cap < 3_000 {
                 continue;
             }
+            // Plain area-weighted mean remap of the same loss density (tagged as another
+            // quantity, so no rescale): its error is the area mismatch between a coarse
+            // triangle and the fine ones merged into it, weighted by the skin-layer loss.
+            // Observed −1.3 % at cap 10 000 and +1.0 % at 3 000 (+16 % at 500), so the 1 %
+            // loss acceptance of #147 holds only through the rescale; 2 % bounds the plain
+            // remap at display caps, and the rescale factor (local display error) must stay
+            // within 1/1.15 … 1.15 (observed 1.046 and 1.112).
+            let plain = jouleon_fem2d::FieldMap {
+                quantity: FieldQuantity::CurrentDensity,
+                ..maps.map.clone()
+            }
+            .decimate(cap)
+            .unwrap();
+            assert_eq!(plain.triangles, m.map.triangles);
+            let rel_plain = plain.integral() / full - 1.0;
+            let scale = m
+                .map
+                .values
+                .iter()
+                .zip(&plain.values)
+                .filter(|(_, p)| **p > 0.0)
+                .map(|(s, p)| s / p)
+                .fold(1.0f64, |acc, r| acc.max(r).max(1.0 / r));
+            eprintln!("  cap {cap}: plain loss remap rel {rel_plain:.1e}, rescale {scale:.3}");
+            assert!(
+                rel_plain.abs() < 0.02,
+                "cap {cap}: plain loss rel {rel_plain}"
+            );
+            assert!(scale < 1.15, "cap {cap}: rescale factor {scale}");
+            // ∫|J| dA by the plain mean remap (observed −0.4 % at 10 000, +0.4 % at 3 000).
             let j_full = model
                 .field_map(f, 0, FieldQuantity::CurrentDensity, i, None)
                 .unwrap();

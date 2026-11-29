@@ -10,9 +10,10 @@
 //!    inverted or degenerate triangle) and, in the first stages, if region borders and the
 //!    outer boundary keep their shape: an interior vertex may move onto any neighbour, a
 //!    border vertex only along its border and only where the border is straight (stage 0:
-//!    turning angle ≤ 1°, quality guard; stage 1: ≤ 15°; stage 2: any angle on a border with
-//!    two border edges). Stage 3 (only for very small caps) ignores borders. Every triangle
-//!    keeps its region.
+//!    turning angle ≤ 3°, quality guard; stage 1: ≤ 20°, quality guard; stage 2: any angle on
+//!    a border with two border edges). Stage 3 (only for very small caps) ignores borders.
+//!    Every coarse triangle keeps its region, but in stage 3 a fine triangle can be assigned
+//!    to a coarse triangle of another region.
 //!
 //! The coarse vertices are always a subset of the fine vertices, and every fine triangle is
 //! assigned to exactly one coarse triangle (its own parent, or the triangle that took over a
