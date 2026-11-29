@@ -58,6 +58,39 @@ pub struct CurrentFlowResult {
 /// σ not finite and > 0. [`Error::SingularMatrix`] when a part of the conductor touches no
 /// electrode or the electrodes are not connected (zero current); solver errors.
 pub fn resistance(problem: &CurrentFlowProblem<'_>) -> Result<CurrentFlowResult> {
+    let (k, phi) = solve_unit(problem)?;
+    let [e0, _] = problem.electrodes;
+    let n = problem.mesh.vertices.len();
+    let r = k.mul_vec(&phi)?;
+    let g: f64 = e0.iter().map(|&v| r[v]).sum();
+    if !(g > 0.0 && g.is_finite()) {
+        return Err(Error::SingularMatrix);
+    }
+    Ok(CurrentFlowResult {
+        r_ohm: 1.0 / g,
+        power_at_1v_w: dot(&phi, &r),
+        vertices: n,
+        triangles: problem.mesh.triangles.len(),
+    })
+}
+
+/// Potential φ per mesh vertex in V with electrode 0 at `voltage` (V, finite) and electrode 1
+/// at 0 V (linear in the voltage: `voltage` times the 1 V solution of [`resistance`]).
+/// J = −σ∇φ; field maps via [`crate::field_map::current_flow_field_map`].
+///
+/// Errors: a non-finite voltage ([`Error::InvalidParameter`]), the errors of [`resistance`].
+pub fn potential(problem: &CurrentFlowProblem<'_>, voltage: f64) -> Result<Vec<f64>> {
+    if !voltage.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "voltage must be finite, got {voltage} V"
+        )));
+    }
+    let (_, phi) = solve_unit(problem)?;
+    Ok(phi.into_iter().map(|p| voltage * p).collect())
+}
+
+/// Checks `problem`, assembles K and solves for electrode 0 at 1 V.
+fn solve_unit(problem: &CurrentFlowProblem<'_>) -> Result<(crate::sparse::CsrMatrix, Vec<f64>)> {
     let mesh = problem.mesh;
     let t = problem.thickness;
     if !(t > 0.0 && t.is_finite()) {
@@ -112,17 +145,7 @@ pub fn resistance(problem: &CurrentFlowProblem<'_>) -> Result<CurrentFlowResult>
         .chain(e1.iter().map(|_| 0.0))
         .collect();
     let phi = solve_dirichlet(&k, &vec![0.0; n], &fixed, &values, &CgOptions::default())?;
-    let r = k.mul_vec(&phi)?;
-    let g: f64 = e0.iter().map(|&v| r[v]).sum();
-    if !(g > 0.0 && g.is_finite()) {
-        return Err(Error::SingularMatrix);
-    }
-    Ok(CurrentFlowResult {
-        r_ohm: 1.0 / g,
-        power_at_1v_w: dot(&phi, &r),
-        vertices: n,
-        triangles: mesh.triangles.len(),
-    })
+    Ok((k, phi))
 }
 
 /// Ohmic loss P = I²·R in W of a DC current `current` (A) through the resistance `r_ohm` (Ω).

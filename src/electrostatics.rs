@@ -72,6 +72,51 @@ pub struct CapacitanceMatrix {
 #[allow(clippy::needless_range_loop)] // matrix index notation C[i][j]
 pub fn capacitance_matrix(problem: &ElectrostaticProblem<'_>) -> Result<CapacitanceMatrix> {
     let mesh = problem.mesh;
+    let n = mesh.vertices.len();
+    let (k, owner, conductor_vertices) = setup(problem)?;
+
+    let fixed: Vec<usize> = (0..n).filter(|&v| owner[v].is_some()).collect();
+    let b = vec![0.0; n];
+    let nc = problem.conductors.len();
+    let mut c = vec![vec![0.0; nc]; nc];
+    let mut energy = Vec::with_capacity(nc);
+    let options = CgOptions::default();
+    for j in 0..nc {
+        let values: Vec<f64> = fixed
+            .iter()
+            .map(|&v| if owner[v] == Some(j) { 1.0 } else { 0.0 })
+            .collect();
+        let phi = solve_dirichlet(&k, &b, &fixed, &values, &options)?;
+        let r = k.mul_vec(&phi)?;
+        for (i, verts) in conductor_vertices.iter().enumerate() {
+            c[i][j] = verts.iter().map(|&v| r[v]).sum();
+        }
+        energy.push(0.5 * dot(&phi, &r));
+    }
+    // The residual method is symmetric in exact arithmetic; average away the solver rounding.
+    symmetrize(&mut c);
+    Ok(CapacitanceMatrix {
+        c,
+        energy_j_per_m: energy,
+        vertices: n,
+        triangles: mesh.triangles.len(),
+    })
+}
+
+type Setup = (
+    crate::sparse::CsrMatrix,
+    Vec<Option<usize>>,
+    Vec<Vec<usize>>,
+);
+
+/// Owner tag of a ground vertex in [`setup`].
+const GROUND: usize = usize::MAX;
+
+/// Checks `problem` and assembles the stiffness matrix; returns it, the owner of every vertex
+/// (None = free, Some(k) = conductor k, Some([`GROUND`]) = ground) and the vertices of every
+/// conductor.
+fn setup(problem: &ElectrostaticProblem<'_>) -> Result<Setup> {
+    let mesh = problem.mesh;
     if problem.conductors.is_empty() {
         return Err(Error::InvalidParameter(
             "electrostatics needs at least one conductor".into(),
@@ -83,8 +128,6 @@ pub fn capacitance_matrix(problem: &ElectrostaticProblem<'_>) -> Result<Capacita
         ));
     }
     let n = mesh.vertices.len();
-    // owner[v]: None = free, Some(k) = conductor k, Some(usize::MAX) = ground.
-    const GROUND: usize = usize::MAX;
     let mut owner: Vec<Option<usize>> = vec![None; n];
     let mut fixed_regions: Vec<RegionId> = problem.ground.to_vec();
     let mut claim = |ids: &[RegionId], tag: usize, what: &str| -> Result<Vec<usize>> {
@@ -151,33 +194,33 @@ pub fn capacitance_matrix(problem: &ElectrostaticProblem<'_>) -> Result<Capacita
         coeff.push(EPSILON_0 * eps_r);
     }
     let k = assemble_stiffness(mesh, &coeff)?;
+    Ok((k, owner, conductor_vertices))
+}
 
-    let fixed: Vec<usize> = (0..n).filter(|&v| owner[v].is_some()).collect();
-    let b = vec![0.0; n];
-    let nc = problem.conductors.len();
-    let mut c = vec![vec![0.0; nc]; nc];
-    let mut energy = Vec::with_capacity(nc);
-    let options = CgOptions::default();
-    for j in 0..nc {
-        let values: Vec<f64> = fixed
-            .iter()
-            .map(|&v| if owner[v] == Some(j) { 1.0 } else { 0.0 })
-            .collect();
-        let phi = solve_dirichlet(&k, &b, &fixed, &values, &options)?;
-        let r = k.mul_vec(&phi)?;
-        for (i, verts) in conductor_vertices.iter().enumerate() {
-            c[i][j] = verts.iter().map(|&v| r[v]).sum();
-        }
-        energy.push(0.5 * dot(&phi, &r));
+/// Potential φ per mesh vertex in V with conductor i at `voltages[i]` (V, one finite value
+/// per conductor of `problem`) and ground at 0 V. E = −∇φ; field maps via
+/// [`crate::field_map::electrostatic_field_map`].
+///
+/// Errors ([`Error::InvalidParameter`]): `voltages` not one finite value per conductor, the
+/// errors of [`capacitance_matrix`].
+pub fn potential(problem: &ElectrostaticProblem<'_>, voltages: &[f64]) -> Result<Vec<f64>> {
+    if voltages.len() != problem.conductors.len() || voltages.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "need one finite voltage in V per conductor ({} conductors), got {voltages:?}",
+            problem.conductors.len()
+        )));
     }
-    // The residual method is symmetric in exact arithmetic; average away the solver rounding.
-    symmetrize(&mut c);
-    Ok(CapacitanceMatrix {
-        c,
-        energy_j_per_m: energy,
-        vertices: n,
-        triangles: mesh.triangles.len(),
-    })
+    let (k, owner, _) = setup(problem)?;
+    let n = problem.mesh.vertices.len();
+    let fixed: Vec<usize> = (0..n).filter(|&v| owner[v].is_some()).collect();
+    let values: Vec<f64> = fixed
+        .iter()
+        .map(|&v| match owner[v] {
+            Some(c) if c != GROUND => voltages[c],
+            _ => 0.0,
+        })
+        .collect();
+    solve_dirichlet(&k, &vec![0.0; n], &fixed, &values, &CgOptions::default())
 }
 
 pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {

@@ -158,6 +158,40 @@ fn coil_load(mesh: &Mesh, coil: &Coil, ci: usize) -> Result<(Vec<f64>, Vec<f64>)
 /// without μ_r or with μ_r not finite and > 0, no Dirichlet vertex. Errors of the solver.
 pub fn inductance_matrix(problem: &MagnetostaticProblem<'_>) -> Result<InductanceMatrix> {
     let mesh = problem.mesh;
+    let (k, fixed, loads, part_areas) = setup(problem)?;
+    let zeros = vec![0.0; fixed.len()];
+    let nc = problem.coils.len();
+    let mut l = vec![vec![0.0; nc]; nc];
+    let mut energy = Vec::with_capacity(nc);
+    let options = CgOptions::default();
+    for j in 0..nc {
+        let a = solve_dirichlet(&k, &loads[j], &fixed, &zeros, &options)?;
+        for i in 0..nc {
+            l[i][j] = dot(&loads[i], &a);
+        }
+        energy.push(0.5 * k.energy(&a)?);
+    }
+    symmetrize(&mut l);
+    Ok(InductanceMatrix {
+        l,
+        energy_j_per_m: energy,
+        part_areas_m2: part_areas,
+        vertices: mesh.vertices.len(),
+        triangles: mesh.triangles.len(),
+    })
+}
+
+type Setup = (
+    crate::sparse::CsrMatrix,
+    Vec<usize>,
+    Vec<Vec<f64>>,
+    Vec<Vec<f64>>,
+);
+
+/// Checks `problem` and assembles the stiffness matrix, the Dirichlet vertices, the load
+/// vector of every coil at 1 A and the part areas (m²).
+fn setup(problem: &MagnetostaticProblem<'_>) -> Result<Setup> {
+    let mesh = problem.mesh;
     if problem.coils.is_empty() {
         return Err(Error::InvalidParameter(
             "magnetostatics needs at least one coil".into(),
@@ -190,7 +224,6 @@ pub fn inductance_matrix(problem: &MagnetostaticProblem<'_>) -> Result<Inductanc
                 .into(),
         ));
     }
-    let zeros = vec![0.0; fixed.len()];
     let mut loads = Vec::with_capacity(problem.coils.len());
     let mut part_areas = Vec::with_capacity(problem.coils.len());
     for (ci, coil) in problem.coils.iter().enumerate() {
@@ -198,25 +231,38 @@ pub fn inductance_matrix(problem: &MagnetostaticProblem<'_>) -> Result<Inductanc
         loads.push(g);
         part_areas.push(a);
     }
-    let nc = problem.coils.len();
-    let mut l = vec![vec![0.0; nc]; nc];
-    let mut energy = Vec::with_capacity(nc);
-    let options = CgOptions::default();
-    for j in 0..nc {
-        let a = solve_dirichlet(&k, &loads[j], &fixed, &zeros, &options)?;
-        for i in 0..nc {
-            l[i][j] = dot(&loads[i], &a);
-        }
-        energy.push(0.5 * k.energy(&a)?);
+    Ok((k, fixed, loads, part_areas))
+}
+
+/// Vector potential A_z per mesh vertex in Wb/m for the coil currents `currents` (A per turn,
+/// one per coil of `problem`, DC), the superposition Σ_i I_i·A_i of the solves of
+/// [`inductance_matrix`]. B = (∂A/∂y, −∂A/∂x); field maps via
+/// [`crate::field_map::magnetostatic_field_map`].
+///
+/// Errors ([`Error::InvalidParameter`]): `currents` not one finite value per coil, the errors
+/// of [`inductance_matrix`].
+pub fn vector_potential(problem: &MagnetostaticProblem<'_>, currents: &[f64]) -> Result<Vec<f64>> {
+    if currents.len() != problem.coils.len() || currents.iter().any(|c| !c.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "need one finite current in A per coil ({} coils), got {currents:?}",
+            problem.coils.len()
+        )));
     }
-    symmetrize(&mut l);
-    Ok(InductanceMatrix {
-        l,
-        energy_j_per_m: energy,
-        part_areas_m2: part_areas,
-        vertices: mesh.vertices.len(),
-        triangles: mesh.triangles.len(),
-    })
+    let (k, fixed, loads, _) = setup(problem)?;
+    let n = problem.mesh.vertices.len();
+    let mut b = vec![0.0; n];
+    for (g, &i) in loads.iter().zip(currents) {
+        for (bv, gv) in b.iter_mut().zip(g) {
+            *bv += i * gv;
+        }
+    }
+    solve_dirichlet(
+        &k,
+        &b,
+        &fixed,
+        &vec![0.0; fixed.len()],
+        &CgOptions::default(),
+    )
 }
 
 /// DC resistance per unit length of `coil`, Ω/m: Σ_k N_k²/(σ_k·S_k) over its parts, with the
