@@ -23,9 +23,10 @@
 //! base mesh still exceeds the cap, its shortest edges are collapsed with region borders kept
 //! where possible (see `crate::decimate`). Near curved boundaries
 //! ([`crate::mesh::Mesh::refine_uniform_on_circles`]) the straight parent misses the chord sag
-//! (≈ 1e-3 of a skin layer on a 128-segment circle) and a collapse changes the covered area
-//! slightly; the loss density is therefore rescaled per region so that the loss of the
-//! decimated map equals the fine one.
+//! (≈ 1e-3 of a skin layer on a 128-segment circle): fine for display, not for loss
+//! extraction. Coarse triangles from edge collapse cover the skin layer much less
+//! accurately, so after a collapse the loss density is rescaled per region so that the loss
+//! of the decimated map equals the fine one.
 //!
 //! Reference: Brenner & Scott, *The Mathematical Theory of Finite Element Methods*, 3rd ed.,
 //! Springer 2008, §0.4 (P1 gradients are constant per element).
@@ -33,6 +34,7 @@
 use jouleon_core::{Error, Result};
 
 use crate::decimate::coarsen;
+pub use crate::decimate::MIN_DECIMATE_TRIANGLES;
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
@@ -197,15 +199,18 @@ impl FieldMap {
     /// allows it; see `crate::decimate`). The result always has at most `max_triangles`
     /// triangles; a map already within the cap is returned unchanged.
     ///
-    /// Values are area-weighted means of the fine triangles each coarse triangle stands for.
-    /// For [`FieldQuantity::LossDensity`] the values of every region are then scaled so that
+    /// Values are area-weighted means of the fine triangles each coarse triangle stands for
+    /// (un-refinement alone keeps the integral up to the chord sag of curved borders, see
+    /// the module docs). If edges were collapsed, the values of a
+    /// [`FieldQuantity::LossDensity`] map are then scaled per region so that
     /// [`FieldMap::integral`] per region (the loss, W/m) equals the fine loss that went to
     /// that region's coarse triangles (the coarse triangles of curved or collapsed borders
     /// cover a slightly different area); the total loss is kept to rounding.
     ///
-    /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, a map whose triangles do not
-    /// have the child structure of a uniform refinement for the claimed levels, a cap too
-    /// small for the mesh topology (well below 100 triangles for the templates).
+    /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, or below
+    /// [`MIN_DECIMATE_TRIANGLES`] (64) for a map with more triangles than that; a map whose
+    /// triangles do not have the child structure of a uniform refinement for the claimed
+    /// levels; a cap the edge collapse cannot meet (not seen for caps ≥ 64 on the templates).
     pub fn decimate(&self, max_triangles: usize) -> Result<FieldMap> {
         if max_triangles == 0 {
             return Err(Error::InvalidParameter(
@@ -241,7 +246,7 @@ impl FieldMap {
             c.regions,
             c.levels,
         )?;
-        if self.quantity == FieldQuantity::LossDensity {
+        if self.quantity == FieldQuantity::LossDensity && c.collapsed {
             // Per-region integral of the fine and of the coarse map.
             let mut fine: Vec<(RegionId, f64, f64)> = Vec::new();
             let slot = |r: RegionId, fine: &mut Vec<(RegionId, f64, f64)>| match fine
@@ -728,15 +733,33 @@ mod tests {
         assert_eq!(coarse.region_of_triangle, base.triangle_regions);
         assert!((coarse.integral() / map.integral() - 1.0).abs() < 1e-12);
         assert!(coarse.min >= map.min && coarse.max <= map.max);
-        // No level left: below the base mesh its edges are collapsed, the cap holds and the
-        // loss per region is kept; a fake level count is an error.
-        for cap in [coarse.triangles.len() / 2, 16] {
-            let c = coarse.decimate(cap).unwrap();
+        // No level left (the fine map taken as a base mesh): its edges are collapsed, the
+        // cap holds and the loss is kept; a cap below the minimum is an error.
+        let flat = FieldMap {
+            refinement_levels: 0,
+            ..map.clone()
+        };
+        assert!(flat.triangles.len() > 2 * MIN_DECIMATE_TRIANGLES);
+        assert!(flat.decimate(MIN_DECIMATE_TRIANGLES - 1).is_err());
+        for cap in [flat.triangles.len() / 2, MIN_DECIMATE_TRIANGLES] {
+            let c = flat.decimate(cap).unwrap();
             assert!(c.triangles.len() <= cap, "cap {cap}: {}", c.triangles.len());
             assert_eq!(c.refinement_levels, 0);
             assert!((c.integral() / map.integral() - 1.0).abs() < 1e-12);
             assert!((0..c.triangles.len()).all(|t| c.triangle_area(t) > 0.0));
+            // Straight region borders keep the area of both unit squares.
+            for r in [RegionId(0), RegionId(1)] {
+                let area: f64 = (0..c.triangles.len())
+                    .filter(|&t| c.region_of_triangle[t] == r)
+                    .map(|t| c.triangle_area(t))
+                    .sum();
+                assert!(
+                    (area - 1.0).abs() < 1e-12,
+                    "cap {cap}: region {r:?} area {area}"
+                );
+            }
         }
+        assert_eq!(coarse.decimate(coarse.triangles.len()).unwrap(), coarse);
         let fake = FieldMap {
             refinement_levels: 1,
             ..coarse.clone()

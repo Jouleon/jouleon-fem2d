@@ -35,7 +35,7 @@
 pub mod axisymmetric;
 pub mod constants;
 pub mod current_flow;
-mod decimate;
+pub(crate) mod decimate;
 pub mod eddy;
 pub mod electrostatics;
 pub mod fe;

@@ -27,6 +27,10 @@ use jouleon_core::{Error, Result};
 
 use crate::geometry::{Point2, RegionId};
 
+/// Smallest cap (triangle count) that [`coarsen`] accepts for a mesh above it: below it a
+/// field map loses its regions and is useless for display.
+pub const MIN_DECIMATE_TRIANGLES: usize = 64;
+
 /// The coarse mesh and its relation to the fine one.
 pub(crate) struct Coarse {
     /// Coarse vertices (m).
@@ -41,6 +45,8 @@ pub(crate) struct Coarse {
     pub vertex_source: Vec<usize>,
     /// Coarse triangle of every fine triangle.
     pub owner: Vec<usize>,
+    /// Whether edges were collapsed (stage 2 of the rule).
+    pub collapsed: bool,
 }
 
 fn bad() -> Error {
@@ -66,7 +72,8 @@ fn quality(a: Point2, b: Point2, c: Point2) -> f64 {
 
 /// Coarsens the mesh to at most `cap` triangles (see the module docs).
 ///
-/// Errors ([`Error::InvalidParameter`]): `cap` = 0, triangles without the child structure of
+/// Errors ([`Error::InvalidParameter`]): `cap` below [`MIN_DECIMATE_TRIANGLES`] for a mesh
+/// that exceeds it, triangles without the child structure of
 /// the claimed refinement levels, a cap that even stage 3 of the edge collapse cannot meet.
 pub(crate) fn coarsen(
     nodes: &[Point2],
@@ -75,10 +82,12 @@ pub(crate) fn coarsen(
     levels: u32,
     cap: usize,
 ) -> Result<Coarse> {
-    if cap == 0 {
-        return Err(Error::InvalidParameter(
-            "max_triangles must be at least 1".into(),
-        ));
+    if cap < MIN_DECIMATE_TRIANGLES && triangles.len() > cap {
+        return Err(Error::InvalidParameter(format!(
+            "max_triangles = {cap} is below the smallest display cap \
+             {MIN_DECIMATE_TRIANGLES} for a map of {} triangles",
+            triangles.len()
+        )));
     }
     if triangles
         .iter()
@@ -103,7 +112,8 @@ pub(crate) fn coarsen(
         levels -= 1;
     }
     let mut vertex_source: Vec<usize> = (0..n_nodes).collect();
-    if tris.len() > cap {
+    let collapsed = tris.len() > cap;
+    if collapsed {
         let (t, r, forward) = collapse(&nodes[..n_nodes], &tris, &regs, cap)?;
         for o in owner.iter_mut() {
             *o = forward[*o];
@@ -136,6 +146,7 @@ pub(crate) fn coarsen(
         levels,
         vertex_source,
         owner,
+        collapsed,
     })
 }
 
