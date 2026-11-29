@@ -44,7 +44,7 @@ use num_complex::Complex64;
 
 use crate::constants::MU_0;
 use crate::fe::{P1Element, TRI_QUAD_DEG4};
-use crate::field_map::{FieldMap, FieldQuantity};
+use crate::field_map::{FieldMap, FieldQuantity, NodalField};
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Observer, Tracker};
@@ -427,6 +427,37 @@ pub(crate) fn solve_eddy_current_tracked(
         triangles: nt,
         iterations,
     })
+}
+
+/// Nodal vector potential of an eddy-current solution for the loop current `current_peak`
+/// (A, peak amplitude, finite): the instantaneous value A_z(ωt = 0) = Re(Â)·I in Wb/m at every
+/// vertex ([`FieldQuantity::VectorPotential`]); its contours are the flux lines at that
+/// instant (at f = 0 the static flux lines). `refinement_levels` as in [`FieldMap::new`].
+///
+/// Errors ([`Error::InvalidParameter`]): a non-finite current, a solution with another vertex
+/// count than the mesh, errors of [`NodalField::new`].
+pub fn eddy_vector_potential(
+    problem: &EddyCurrentProblem<'_>,
+    solution: &EddyCurrentSolution,
+    current_peak: f64,
+    refinement_levels: u32,
+) -> Result<NodalField> {
+    if !current_peak.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "current must be finite, got {current_peak} A"
+        )));
+    }
+    if solution.a.len() != problem.mesh.vertices.len() {
+        return Err(Error::InvalidParameter(
+            "the eddy-current solution does not belong to this problem".into(),
+        ));
+    }
+    NodalField::new(
+        problem.mesh,
+        FieldQuantity::VectorPotential,
+        solution.a.iter().map(|a| a.re * current_peak).collect(),
+        refinement_levels,
+    )
 }
 
 /// Field map of an eddy-current solution ([`solve_eddy_current`] of the same `problem`) for

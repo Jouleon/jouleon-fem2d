@@ -31,8 +31,8 @@ pub use axisymmetric::{coaxial_coils, AxisymmetricInductanceModel, CoaxialCoil};
 pub use capacitance::{coax_capacitance, concentric_shells, parallel_plate, CapacitanceModel};
 pub use current_flow::{bar, CurrentFlowModel};
 pub use eddy::{
-    busbar, foil_winding, rac_sweep, round_wire, slot_conductor, tube, two_wire, EddyCurrentModel,
-    EddyCurrentResult, EddyDiscretization, RacPoint,
+    busbar, foil_winding, rac_sweep, rac_sweep_observed, round_wire, slot_conductor, tube,
+    two_wire, EddyCurrentModel, EddyCurrentResult, EddyDiscretization, RacPoint,
 };
 pub use inductance::{coax_inductance, toroid_top_view, InductanceModel, InductanceResult};
 pub use microstrip::{microstrip, MicrostripModel, MicrostripResult};

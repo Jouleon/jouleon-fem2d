@@ -32,6 +32,7 @@
 pub mod axisymmetric;
 pub mod constants;
 pub mod current_flow;
+mod decimate;
 pub mod eddy;
 pub mod electrostatics;
 pub mod fe;
@@ -45,9 +46,10 @@ pub mod sparse;
 pub mod templates;
 pub mod verification;
 
-pub use field_map::{FieldMap, FieldQuantity};
+pub use field_map::{FieldMap, FieldMaps, FieldQuantity, IsoLine, NodalField};
 pub use geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 pub use mesh::{mesh_geometry, Mesh, MeshOptions};
+pub use observe::{Control, SolveProgress};
 pub use verification::{
     laplace_manufactured_study, richardson_halving, ConvergenceLevel, ConvergenceStudy,
     RichardsonEstimate,

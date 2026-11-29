@@ -93,7 +93,9 @@ pub fn solve_dirichlet(
     values: &[f64],
     options: &CgOptions,
 ) -> Result<Vec<f64>> {
-    unobserved(1, |t| solve_dirichlet_tracked(k, b, fixed, values, options, t))
+    unobserved(1, |t| {
+        solve_dirichlet_tracked(k, b, fixed, values, options, t)
+    })
 }
 
 /// As [`solve_dirichlet`], reporting the CG iterations to `tracker`.

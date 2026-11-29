@@ -127,7 +127,10 @@ pub(crate) fn residual_fraction(r_over_b: f64, rel_tol: f64) -> f64 {
 }
 
 /// Runs `f` with a tracker that never stops (the plain, unobserved functions).
-pub(crate) fn unobserved<T>(steps: usize, f: impl FnOnce(&mut Tracker<'_>) -> Result<T>) -> Result<T> {
+pub(crate) fn unobserved<T>(
+    steps: usize,
+    f: impl FnOnce(&mut Tracker<'_>) -> Result<T>,
+) -> Result<T> {
     let mut go = |_: SolveProgress| Control::Continue;
     let mut t = Tracker::new(&mut go, steps);
     f(&mut t)
