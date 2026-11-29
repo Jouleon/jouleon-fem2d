@@ -3,7 +3,8 @@
 use jouleon_core::{Error, Result};
 
 use super::{circle_segments, mesh_options, positive};
-use crate::current_flow::{resistance, CurrentFlowProblem, CurrentFlowResult};
+use crate::current_flow::{potential, resistance, CurrentFlowProblem, CurrentFlowResult};
+use crate::field_map::{current_flow_field_map, FieldMap, FieldQuantity};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 
@@ -53,6 +54,44 @@ impl CurrentFlowModel {
             thickness: length_z,
             electrodes: [&e0, &e1],
         })
+    }
+
+    /// Field map ([`current_flow_field_map`]: |J| in A/m², |E| in V/m, loss density in W/m³
+    /// or φ in V) after `refinements` uniform refinements (as
+    /// [`CurrentFlowModel::solve_refined`]) with electrode 0 at `voltage` (V) and electrode 1
+    /// at 0 V; with `max_triangles` decimated for display ([`FieldMap::decimate`]).
+    ///
+    /// Errors: as [`CurrentFlowModel::solve_refined`], [`potential`],
+    /// [`current_flow_field_map`] and [`FieldMap::decimate`].
+    pub fn field_map(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+    ) -> Result<FieldMap> {
+        let ModelKind::Planar { length_z } = self.geometry.kind else {
+            return Err(Error::InvalidParameter(
+                "current flow needs a planar model".into(),
+            ));
+        };
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        let [e0, e1] = self.electrodes.map(|(a, b)| on_segment(&mesh, a, b));
+        let phi = potential(
+            &CurrentFlowProblem {
+                mesh: &mesh,
+                sigma: &self.sigma,
+                thickness: length_z,
+                electrodes: [&e0, &e1],
+            },
+            voltage,
+        )?;
+        let map = current_flow_field_map(&mesh, &self.sigma, &phi, quantity, refinements)?;
+        match max_triangles {
+            Some(n) => map.decimate(n),
+            None => Ok(map),
+        }
     }
 }
 

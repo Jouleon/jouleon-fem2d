@@ -3,7 +3,10 @@
 use jouleon_core::{Error, Result};
 
 use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
-use crate::electrostatics::{capacitance_matrix, CapacitanceMatrix, ElectrostaticProblem};
+use crate::electrostatics::{
+    capacitance_matrix, potential, CapacitanceMatrix, ElectrostaticProblem,
+};
+use crate::field_map::{electrostatic_field_map, FieldMap, FieldQuantity};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, MeshOptions};
 
@@ -50,6 +53,38 @@ impl CapacitanceModel {
             conductors: &self.conductors,
             ground: &self.ground,
         })
+    }
+
+    /// Field map ([`electrostatic_field_map`]: |E| in V/m or φ in V) on the template mesh
+    /// after `refinements` uniform refinements (as [`CapacitanceModel::solve_refined`]) with
+    /// conductor i at `voltages[i]` (V) and ground at 0 V; with `max_triangles` decimated for
+    /// display ([`FieldMap::decimate`]).
+    ///
+    /// Errors: as [`CapacitanceModel::solve_refined`], [`potential`],
+    /// [`electrostatic_field_map`] and [`FieldMap::decimate`].
+    pub fn field_map(
+        &self,
+        refinements: u32,
+        voltages: &[f64],
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+    ) -> Result<FieldMap> {
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        let phi = potential(
+            &ElectrostaticProblem {
+                mesh: &mesh,
+                eps_r: &self.eps_r,
+                conductors: &self.conductors,
+                ground: &self.ground,
+            },
+            voltages,
+        )?;
+        let map = electrostatic_field_map(&mesh, &phi, quantity, refinements)?;
+        match max_triangles {
+            Some(n) => map.decimate(n),
+            None => Ok(map),
+        }
     }
 }
 

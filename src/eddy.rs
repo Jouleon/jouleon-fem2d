@@ -43,7 +43,8 @@ use jouleon_core::{Error, Result};
 use num_complex::Complex64;
 
 use crate::constants::MU_0;
-use crate::fe::P1Element;
+use crate::fe::{P1Element, TRI_QUAD_DEG4};
+use crate::field_map::{FieldMap, FieldQuantity};
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
 use crate::sparse::{solve_cocg, CgOptions, ComplexCsrMatrix};
@@ -400,6 +401,133 @@ pub fn solve_eddy_current(problem: &EddyCurrentProblem<'_>) -> Result<EddyCurren
         triangles: nt,
         iterations,
     })
+}
+
+/// Field map of an eddy-current solution ([`solve_eddy_current`] of the same `problem`) for
+/// the loop current `current_peak` (A, peak amplitude, finite; the solution is for 1 A and
+/// scales linearly):
+///
+/// - [`FieldQuantity::CurrentDensity`]: triangle mean of |Ĵ| in A/m² (peak amplitude),
+///   Ĵ = σ·(u_k − jω·A) (P1 in A, constant u_k per conductor), by the degree-4 rule
+///   [`crate::fe::TRI_QUAD_DEG4`]; 0 in non-conducting triangles.
+/// - [`FieldQuantity::LossDensity`]: exact triangle mean of the time-averaged loss density
+///   p = ½·|Ĵ|²/σ in W/m³, so ∫ p dA = ½·|Î|²·R' (W/m; = I_rms²·R'), the loss of the solve.
+///
+/// Floating conductors (conducting regions outside every listed conductor) use their own u,
+/// recovered from the zero-net-current constraint u = jω·∫σA dA / ∫σ dA (the circuit equation
+/// of the solve). `refinement_levels` as in [`FieldMap::new`].
+///
+/// Errors ([`Error::InvalidParameter`]): another quantity, a non-finite current, a solution
+/// that does not belong to the problem (vertex count, frequency, conductor count), the input
+/// errors of [`solve_eddy_current`], errors of [`FieldMap::new`].
+pub fn eddy_field_map(
+    problem: &EddyCurrentProblem<'_>,
+    solution: &EddyCurrentSolution,
+    quantity: FieldQuantity,
+    current_peak: f64,
+    refinement_levels: u32,
+) -> Result<FieldMap> {
+    let mesh = problem.mesh;
+    if !current_peak.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "current must be finite, got {current_peak} A"
+        )));
+    }
+    if !matches!(
+        quantity,
+        FieldQuantity::CurrentDensity | FieldQuantity::LossDensity
+    ) {
+        return Err(Error::InvalidParameter(format!(
+            "eddy currents have no field map of {quantity:?} (use CurrentDensity or LossDensity)"
+        )));
+    }
+    if solution.a.len() != mesh.vertices.len()
+        || solution.u.len() != problem.conductors.len()
+        || solution.frequency_hz != problem.frequency
+    {
+        return Err(Error::InvalidParameter(
+            "the eddy-current solution does not belong to this problem".into(),
+        ));
+    }
+    let nt = mesh.triangles.len();
+    let jw = Complex64::new(0.0, 2.0 * std::f64::consts::PI * problem.frequency);
+    let mut sig = Vec::with_capacity(nt);
+    for &m in &mesh.triangle_materials {
+        let s = lookup(problem.sigma, m).unwrap_or(0.0);
+        if !(s >= 0.0 && s.is_finite()) {
+            return Err(Error::InvalidParameter(format!(
+                "sigma of material {} must be finite and >= 0 S/m, got {s}",
+                m.0
+            )));
+        }
+        sig.push(s);
+    }
+    // u per triangle: listed conductors from the solution, floating regions from their
+    // zero-current constraint.
+    let mut u_t: Vec<Option<Complex64>> = vec![None; nt];
+    let mut floating: Vec<(RegionId, Complex64, f64, Vec<usize>)> = Vec::new();
+    for t in 0..nt {
+        if sig[t] <= 0.0 {
+            continue;
+        }
+        let r = mesh.triangle_regions[t];
+        if let Some(k) = problem
+            .conductors
+            .iter()
+            .position(|c| c.regions.contains(&r))
+        {
+            u_t[t] = Some(solution.u[k]);
+            continue;
+        }
+        let e = P1Element::of(mesh, t)?;
+        let a_mean = mesh.triangles[t]
+            .iter()
+            .map(|&v| solution.a[v])
+            .sum::<Complex64>()
+            / 3.0;
+        let i = match floating.iter().position(|f| f.0 == r) {
+            Some(i) => i,
+            None => {
+                floating.push((r, Complex64::new(0.0, 0.0), 0.0, Vec::new()));
+                floating.len() - 1
+            }
+        };
+        let f = &mut floating[i];
+        f.1 += a_mean * sig[t] * e.area;
+        f.2 += sig[t] * e.area;
+        f.3.push(t);
+    }
+    for (_, sa, g, ts) in &floating {
+        let u = jw * sa / *g;
+        for &t in ts {
+            u_t[t] = Some(u);
+        }
+    }
+    let mut values = Vec::with_capacity(nt);
+    for t in 0..nt {
+        let Some(u) = u_t[t] else {
+            values.push(0.0);
+            continue;
+        };
+        let w = mesh.triangles[t].map(|v| (u - jw * solution.a[v]) * current_peak);
+        let v = match quantity {
+            FieldQuantity::CurrentDensity => {
+                TRI_QUAD_DEG4
+                    .iter()
+                    .map(|(l, wq)| (w[0] * l[0] + w[1] * l[1] + w[2] * l[2]).norm() * wq)
+                    .sum::<f64>()
+                    * sig[t]
+            }
+            _ => {
+                // Mean of |w|² over a triangle = (Σ|w_i|² + |Σw_i|²)/12 (P1, exact).
+                let s2: f64 = w.iter().map(|z| z.norm_sqr()).sum();
+                let sum = w[0] + w[1] + w[2];
+                0.5 * sig[t] * (s2 + sum.norm_sqr()) / 12.0
+            }
+        };
+        values.push(v);
+    }
+    FieldMap::new(mesh, quantity, values, refinement_levels)
 }
 
 /// Gaussian elimination with partial pivoting for a small dense complex system.

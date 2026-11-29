@@ -10,6 +10,9 @@
 //! (δ/8 > h_c) the conductor gets uniform rings of spacing h_c, so the mesh does not depend on
 //! f any more (the f = 0 and f = 1 Hz meshes of a template are identical).
 //!
+//! The foil winding grades every foil from both surfaces (lines parallel to the foils, as the
+//! slot), the busbar grades concentric rectangles below its whole surface.
+//!
 //! **Fineness.** As for the static templates ([`crate::templates`]): every length scale of
 //! the mesh (h_s, h_c, the air size) is divided by the fineness and every circle gets
 //! proportionally more segments, all re-sampled on the true circles. Doubling the fineness
@@ -20,9 +23,10 @@ use num_complex::Complex64;
 
 use super::{circle_segments, mesh_options, positive};
 use crate::eddy::{
-    skin_depth, solve_eddy_current, DirichletBoundary, EddyConductor, EddyCurrentProblem,
-    EddyCurrentSolution,
+    eddy_field_map, skin_depth, solve_eddy_current, DirichletBoundary, EddyConductor,
+    EddyCurrentProblem, EddyCurrentSolution,
 };
+use crate::field_map::{FieldMap, FieldQuantity};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 
@@ -42,6 +46,8 @@ enum Kind {
     Tube { ri: f64, ro: f64, rr: f64 },
     Slot { h: f64, w: f64 },
     TwoWire { a: f64, d: f64 },
+    Foil { m: usize, d: f64, g: f64, w: f64 },
+    Busbar { w: f64, t: f64, rr: f64 },
 }
 
 /// A parametric time-harmonic model; [`EddyCurrentModel::solve`] meshes it for each frequency
@@ -309,6 +315,110 @@ impl EddyCurrentModel {
                     circles,
                 })
             }
+            Kind::Foil { m, d, g, w } => {
+                let h_c = d.min(w) / (8.0 * fin);
+                let hs = h_s(h_c);
+                let mut regions = Vec::new();
+                let mut conductors = Vec::with_capacity(m);
+                let mut id = 0u32;
+                // Previous foil's top line (y, point spacing) for the gap above it.
+                let mut below: Option<(f64, f64)> = None;
+                for k in 0..m {
+                    let lo = k as f64 * (d + g);
+                    let hi = lo + d;
+                    // Lines from the top surface down to the bottom surface, graded from both.
+                    let mut ys = vec![hi];
+                    ys.extend(rings(lo, hi, hs, h_c, true).into_iter().map(|r| r.0));
+                    ys.push(lo);
+                    let sp = line_spacings(&ys);
+                    if let Some((y_b, s_b)) = below {
+                        let n = ys.len() - 1;
+                        regions.push(Region::new(
+                            RegionId(id),
+                            AIR,
+                            strip(y_b, s_b, ys[n], sp[n], w)?,
+                        ));
+                        id += 1;
+                    }
+                    let mut cond = Vec::new();
+                    for i in 0..ys.len() - 1 {
+                        regions.push(Region::new(
+                            RegionId(id),
+                            COPPER,
+                            strip(ys[i + 1], sp[i + 1], ys[i], sp[i], w)?,
+                        ));
+                        cond.push(RegionId(id));
+                        id += 1;
+                    }
+                    conductors.push(EddyConductor {
+                        regions: cond,
+                        positive: true,
+                    });
+                    below = (g > 0.0).then_some((hi, sp[0]));
+                }
+                let y_top = m as f64 * d + (m - 1) as f64 * g;
+                Ok(EddyDiscretization {
+                    geometry: Geometry::new(PLANAR, regions)?,
+                    mu_r,
+                    sigma,
+                    conductors,
+                    dirichlet: DirichletBoundary::Segment {
+                        from: Point2::new(0.0, y_top),
+                        to: Point2::new(w, y_top),
+                    },
+                    mesh_options: mesh_options(h_c),
+                    circles: Vec::new(),
+                })
+            }
+            Kind::Busbar { w, t, rr } => {
+                let h_c = w.min(t) / (8.0 * fin);
+                let hs = h_s(h_c);
+                let half = 0.5 * w.min(t);
+                // Depths of the inner rectangles below the surface, graded from it.
+                let mut depths = vec![0.0];
+                depths.extend(
+                    rings(0.0, half, hs, h_c, false)
+                        .into_iter()
+                        .map(|r| half - r.0),
+                );
+                let sp = line_spacings(&depths);
+                let rect = |k: usize| -> Result<Polygon> {
+                    rectangle_points(0.5 * w - depths[k], 0.5 * t - depths[k], sp[k])
+                };
+                let mut regions = Vec::new();
+                let mut cond = Vec::new();
+                let mut id = 0u32;
+                for k in 0..depths.len() {
+                    let mut r = Region::new(RegionId(id), COPPER, rect(k)?);
+                    if k + 1 < depths.len() {
+                        r = r.with_hole(rect(k + 1)?);
+                    }
+                    regions.push(r);
+                    cond.push(RegionId(id));
+                    id += 1;
+                }
+                let o = Point2::new(0.0, 0.0);
+                let hd = 0.5 * w.hypot(t);
+                let r1 = BUSBAR_NEAR_AIR * hd;
+                let near = Polygon::circle(o, r1, n_circle)?;
+                regions.push(Region::new(RegionId(id), AIR, near.clone()).with_hole(rect(0)?));
+                id += 1;
+                let mut ids = id..;
+                let (air, air_id) = air_shells(&mut ids, o, r1, near, rr, n_circle, fin)?;
+                regions.extend(air);
+                Ok(EddyDiscretization {
+                    geometry: Geometry::new(PLANAR, regions)?,
+                    mu_r,
+                    sigma,
+                    conductors: vec![EddyConductor {
+                        regions: cond,
+                        positive: true,
+                    }],
+                    dirichlet: DirichletBoundary::Regions(vec![RegionId(air_id)]),
+                    mesh_options: mesh_options((rr - hd) / (8.0 * fin)),
+                    circles: vec![(o, rr, n_circle)],
+                })
+            }
         }
     }
 
@@ -373,6 +483,155 @@ impl EddyCurrentModel {
             frequency: f,
         })
     }
+
+    /// Field map ([`crate::eddy::eddy_field_map`]) of the solution at frequency `f` (Hz) and
+    /// `refinement` level (as [`EddyCurrentModel::solve`]) for the loop current `current_peak`
+    /// (A, peak amplitude): [`FieldQuantity::CurrentDensity`] |Ĵ| in A/m² or
+    /// [`FieldQuantity::LossDensity`] ½|Ĵ|²/σ in W/m³. With `max_triangles` the map is
+    /// decimated for display onto a coarser refinement level ([`FieldMap::decimate`]; the
+    /// field is still the one of the fine solve).
+    ///
+    /// Errors: as [`EddyCurrentModel::solve`], [`crate::eddy::eddy_field_map`] and
+    /// [`FieldMap::decimate`].
+    pub fn field_map(
+        &self,
+        f: f64,
+        refinement: u32,
+        quantity: FieldQuantity,
+        current_peak: f64,
+        max_triangles: Option<usize>,
+    ) -> Result<FieldMap> {
+        let (mesh, d) = self.mesh_and_discretization(f, refinement)?;
+        let problem = EddyCurrentProblem {
+            mesh: &mesh,
+            mu_r: &d.mu_r,
+            sigma: &d.sigma,
+            conductors: &d.conductors,
+            dirichlet: &d.dirichlet,
+            frequency: f,
+        };
+        let s = solve_eddy_current(&problem)?;
+        let map = eddy_field_map(&problem, &s, quantity, current_peak, refinement)?;
+        match max_triangles {
+            Some(n) => map.decimate(n),
+            None => Ok(map),
+        }
+    }
+}
+
+/// One point of an R_ac(f) sweep ([`rac_sweep`]), per unit length of the planar model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RacPoint {
+    /// Frequency in Hz.
+    pub f_hz: f64,
+    /// AC resistance R'_ac = 2P'/|I|² in Ω/m (all conductors of the loop in series).
+    pub r_ac_ohm_per_m: f64,
+    /// AC inductance L'_ac = 4W'/|I|² in H/m.
+    pub l_ac_h_per_m: f64,
+    /// Resistance factor F_R = R'_ac/R'_dc (dimensionless, ≥ 1 up to discretisation), with
+    /// R'_dc from the f = 0 solve of the same model and refinement.
+    pub f_r: f64,
+    /// Skin depth δ of the conductor material in m (+∞ at f = 0).
+    pub delta_skin_m: f64,
+}
+
+/// R_ac(f) table of `model`: solves at f = 0 (R'_dc) and at every frequency of `freqs` (Hz,
+/// finite, ≥ 0, at most [`MAX_SWEEP_POINTS`]) on the `refinement` level of
+/// [`EddyCurrentModel::solve`] (each frequency has its own skin-depth graded mesh). At
+/// f → 0 the mesh equals the DC mesh and F_R → 1 (the AC correction is O((size/δ)⁴)).
+///
+/// Errors ([`Error::InvalidParameter`]): no frequency or more than [`MAX_SWEEP_POINTS`], a
+/// negative or non-finite frequency; errors of [`EddyCurrentModel::solve`].
+pub fn rac_sweep(
+    model: &EddyCurrentModel,
+    freqs: &[f64],
+    refinement: u32,
+) -> Result<Vec<RacPoint>> {
+    if freqs.is_empty() || freqs.len() > MAX_SWEEP_POINTS {
+        return Err(Error::InvalidParameter(format!(
+            "rac_sweep needs 1 to {MAX_SWEEP_POINTS} frequencies, got {}",
+            freqs.len()
+        )));
+    }
+    if let Some(f) = freqs.iter().find(|&&f| !(f >= 0.0 && f.is_finite())) {
+        return Err(Error::InvalidParameter(format!(
+            "frequency must be finite and >= 0 Hz, got {f}"
+        )));
+    }
+    let dc = model.solve(0.0, refinement)?;
+    freqs
+        .iter()
+        .map(|&f| {
+            let r = if f == 0.0 {
+                dc.clone()
+            } else {
+                model.solve(f, refinement)?
+            };
+            Ok(RacPoint {
+                f_hz: f,
+                r_ac_ohm_per_m: r.r_ohm_per_m,
+                l_ac_h_per_m: r.l_h_per_m,
+                f_r: r.r_ohm_per_m / dc.r_ohm_per_m,
+                delta_skin_m: r.delta_skin_m,
+            })
+        })
+        .collect()
+}
+
+/// Largest number of frequencies of one [`rac_sweep`].
+pub const MAX_SWEEP_POINTS: usize = 256;
+
+/// Near air region of the busbar: circle of this many half-diagonals around the bar.
+const BUSBAR_NEAR_AIR: f64 = 1.25;
+
+/// Point spacing of every line of a graded stack `ys` (positions in m, monotonic): the
+/// thinner of the two strips the line bounds.
+fn line_spacings(ys: &[f64]) -> Vec<f64> {
+    let th: Vec<f64> = ys.windows(2).map(|p| (p[1] - p[0]).abs()).collect();
+    (0..ys.len())
+        .map(|i| {
+            let a = if i > 0 { th[i - 1] } else { f64::INFINITY };
+            let b = th.get(i).copied().unwrap_or(f64::INFINITY);
+            a.min(b)
+        })
+        .collect()
+}
+
+/// Points on the line y from x = 0 to x = w (m) with spacing at most `s` (m).
+fn line_points(y: f64, s: f64, w: f64) -> Vec<Point2> {
+    let n = ((w / s).ceil() as usize).max(1);
+    (0..=n)
+        .map(|i| Point2::new(w * i as f64 / n as f64, y))
+        .collect()
+}
+
+/// Strip 0 ≤ x ≤ w between the lines y_lo and y_hi (m) with the point spacings s_lo, s_hi
+/// (m) on them.
+fn strip(y_lo: f64, s_lo: f64, y_hi: f64, s_hi: f64, w: f64) -> Result<Polygon> {
+    let mut v = line_points(y_lo, s_lo, w);
+    v.extend(line_points(y_hi, s_hi, w).into_iter().rev());
+    Polygon::new(v)
+}
+
+/// Rectangle |x| ≤ hx, |y| ≤ hy (m) with points at spacing at most `s` (m) on its edges.
+fn rectangle_points(hx: f64, hy: f64, s: f64) -> Result<Polygon> {
+    let corners = [
+        Point2::new(-hx, -hy),
+        Point2::new(hx, -hy),
+        Point2::new(hx, hy),
+        Point2::new(-hx, hy),
+    ];
+    let mut v = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let len = (b.x - a.x).hypot(b.y - a.y);
+        let n = ((len / s).ceil() as usize).max(1);
+        for i in 0..n {
+            let t = i as f64 / n as f64;
+            v.push(Point2::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)));
+        }
+    }
+    Polygon::new(v)
 }
 
 /// Outer domain radius of the two-wire template in units of the centre distance.
@@ -618,6 +877,104 @@ pub fn two_wire(
         Kind::TwoWire {
             a: radius,
             d: distance,
+        },
+        sigma,
+        mu_r,
+        fineness,
+    )
+}
+
+/// Foil (layer) winding in a core window, the 1-D portion of Dowell's model: `layers` m foils
+/// of `thickness` d (m) and `width` b (m, the full window height: porosity 1), stacked in y with
+/// insulation `gap` g (m, ≥ 0, air) between them; foil k (k = 1 … m from the bottom) occupies
+/// (k − 1)(d + g) ≤ y ≤ (k − 1)(d + g) + d, 0 ≤ x ≤ b. All foils are solid conductors in series
+/// with the loop current (+z). The core is ideal (μ → ∞): bottom y = 0 and both sides carry
+/// the natural condition (tangential H = 0, so H = 0 below the first layer); the top line
+/// y = m·d + (m − 1)·g carries A = 0, so that Ampère gives H_x = m·I/b there. The field is then
+/// one-dimensional and the template reproduces Dowell's assumption exactly.
+///
+/// Closed forms (P. L. Dowell, "Effects of eddy currents in transformer windings",
+/// Proc. IEE 113 (8), 1966, pp. 1387–1394; Δ = d/δ): R'_dc = m/(σ·d·b),
+/// F_R = Δ·[(sinh 2Δ + sin 2Δ)/(cosh 2Δ − cos 2Δ) + 2(m² − 1)/3·(sinh Δ − sin Δ)/(cosh Δ + cos Δ)];
+/// at DC L' = μ0/b·[d·Σ_k((k − 1)² + (k − 1) + 1/3) + g·Σ_{k<m} k²].
+/// Mesh: each foil graded by δ from both surfaces (module docs). Material (`sigma` in S/m,
+/// relative `mu_r` of the foils) and fineness as for [`round_wire`].
+///
+/// Errors ([`Error::InvalidParameter`]): `layers` not in 1 … [`MAX_FOIL_LAYERS`], a thickness
+/// or width not finite and > 0, a gap not finite and ≥ 0, σ, μ_r or fineness out of range.
+#[allow(clippy::too_many_arguments)]
+pub fn foil_winding(
+    layers: usize,
+    thickness: f64,
+    gap: f64,
+    width: f64,
+    sigma: f64,
+    mu_r: f64,
+    fineness: f64,
+) -> Result<EddyCurrentModel> {
+    if !(1..=MAX_FOIL_LAYERS).contains(&layers) {
+        return Err(Error::InvalidParameter(format!(
+            "layers must be 1 ... {MAX_FOIL_LAYERS}, got {layers}"
+        )));
+    }
+    positive(thickness, "foil thickness in m")?;
+    positive(width, "foil width in m")?;
+    if !(gap >= 0.0 && gap.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "gap must be finite and >= 0 m, got {gap}"
+        )));
+    }
+    EddyCurrentModel::new(
+        Kind::Foil {
+            m: layers,
+            d: thickness,
+            g: gap,
+            w: width,
+        },
+        sigma,
+        mu_r,
+        fineness,
+    )
+}
+
+/// Largest number of layers of [`foil_winding`].
+pub const MAX_FOIL_LAYERS: usize = 32;
+
+/// Rectangular busbar `width` × `thickness` (m), centred at the origin (width along x), with a
+/// coaxial return at `r_return` (m, A = 0 on that circle, as [`round_wire`]); air in between.
+/// The bar is graded by δ below its whole surface (concentric rectangles). Material and
+/// fineness as for [`round_wire`].
+///
+/// Closed forms at DC: R' = 1/(σ·w·t); L' = μ0/(2π)·ln(r_return/g) with the geometric mean
+/// distance g of the rectangle from itself (Grover, *Inductance Calculations*, 1946, ch. 3;
+/// exact for a uniform current up to the quadrupole term of the return circle,
+/// O((w/r_return)⁴)). No closed form exists for R_ac; use [`rac_sweep`] and a refinement study.
+///
+/// Errors ([`Error::InvalidParameter`]): a dimension not finite and > 0, `r_return` below twice
+/// the half-diagonal √(w² + t²)/2, σ, μ_r or fineness out of range.
+pub fn busbar(
+    width: f64,
+    thickness: f64,
+    r_return: f64,
+    sigma: f64,
+    mu_r: f64,
+    fineness: f64,
+) -> Result<EddyCurrentModel> {
+    positive(width, "width in m")?;
+    positive(thickness, "thickness in m")?;
+    positive(r_return, "r_return in m")?;
+    let hd = 0.5 * width.hypot(thickness);
+    if r_return < 2.0 * hd {
+        return Err(Error::InvalidParameter(format!(
+            "r_return {r_return} m must be at least the diagonal {} m of the busbar",
+            2.0 * hd
+        )));
+    }
+    EddyCurrentModel::new(
+        Kind::Busbar {
+            w: width,
+            t: thickness,
+            rr: r_return,
         },
         sigma,
         mu_r,

@@ -21,7 +21,11 @@
 //! - [`current_flow`]: F1 planar stationary current flow, resistance between two electrodes
 //!   (P5-FEM-07).
 //! - [`templates`]: parametric models (coax, concentric shells, parallel plate, coax loop,
-//!   toroid top view) with a mesh fineness that re-samples curved boundaries at every level.
+//!   toroid top view, round wire, tube, slot conductor, two wires, foil winding, busbar) with a
+//!   mesh fineness that re-samples curved boundaries at every level; R_ac(f) sweeps
+//!   ([`templates::rac_sweep`], P5-FEM-09).
+//! - [`field_map`]: per-triangle field maps for display (|J|, loss density, |B|, A_z, |E|, φ)
+//!   with merge-free decimation onto coarser refinement levels (P5-FEM-09).
 //!
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
@@ -31,6 +35,7 @@ pub mod current_flow;
 pub mod eddy;
 pub mod electrostatics;
 pub mod fe;
+pub mod field_map;
 pub mod geometry;
 pub mod magnetostatics;
 pub mod mesh;
@@ -39,6 +44,7 @@ pub mod sparse;
 pub mod templates;
 pub mod verification;
 
+pub use field_map::{FieldMap, FieldQuantity};
 pub use geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 pub use mesh::{mesh_geometry, Mesh, MeshOptions};
 pub use verification::{
