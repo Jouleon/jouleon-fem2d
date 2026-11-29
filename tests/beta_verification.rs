@@ -2,8 +2,9 @@
 //!
 //! - observer/cancel: a 20-point R_ac sweep stops within the point in which the observer says
 //!   stop, the progress is monotone from 0 to 1, and observing does not change the results;
-//! - microstrip field map: Gauss's law, the flux ∮D·n of the nodal potential around the strip
-//!   equals the charge C'·V of the extracted capacitance, and Hammerstad–Jensen's C';
+//! - microstrip field map: Gauss's law, the flux ∮D·n around the strip
+//!   (`MicrostripModel::gauss_law`) equals the charge C'·V of the extracted capacitance, and
+//!   Hammerstad–Jensen's C';
 //! - flux lines: contours of A_z of a single round wire are the circles of the closed form
 //!   A(r) = μ0·I/(2π)·ln(r_return/r) outside and μ0·I/(2π)·(ln(r_return/a) + (1 − r²/a²)/2)
 //!   inside the wire (Ampère);
@@ -15,12 +16,12 @@
 use std::f64::consts::PI;
 
 use jouleon_core::Error;
-use jouleon_fem2d::constants::{EPSILON_0, MU_0};
+use jouleon_fem2d::constants::MU_0;
 use jouleon_fem2d::templates::{
     bar, busbar, coax_capacitance, coax_inductance, microstrip, rac_sweep, rac_sweep_observed,
     round_wire,
 };
-use jouleon_fem2d::{Control, FieldQuantity, NodalField, Point2, SolveProgress};
+use jouleon_fem2d::{Control, FieldQuantity, SolveProgress};
 
 const SIGMA: f64 = 5.8e7;
 
@@ -95,59 +96,6 @@ fn hammerstad_jensen_c(w: f64, h: f64, er: f64) -> f64 {
     eps_eff / (c0 * z01)
 }
 
-/// ∫ ε·(−∇φ)·n ds along the straight segment p → q with the unit normal n, exact for the P1
-/// field: the segment is clipped against every triangle. `eps` gives ε (F/m) at a point.
-fn flux(
-    n: &NodalField,
-    p: Point2,
-    q: Point2,
-    normal: [f64; 2],
-    eps: impl Fn(Point2) -> f64,
-) -> f64 {
-    let len = (q.x - p.x).hypot(q.y - p.y);
-    let mut total = 0.0;
-    for tri in &n.triangles {
-        let v = tri.map(|i| n.nodes[i as usize]);
-        let u = tri.map(|i| n.values[i as usize]);
-        let area2 = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
-        // Barycentric λ_i(s) along the segment is affine in s ∈ [0, 1]: clip to all λ_i ≥ 0.
-        let (mut lo, mut hi) = (0.0f64, 1.0f64);
-        let mut grad = [0.0; 2];
-        // A segment along a mesh edge belongs half to each of the two triangles.
-        let mut weight = 1.0;
-        for i in 0..3 {
-            let (b, c) = (v[(i + 1) % 3], v[(i + 2) % 3]);
-            let lam = |x: Point2| ((b.x - x.x) * (c.y - x.y) - (c.x - x.x) * (b.y - x.y)) / area2;
-            let (l0, l1) = (lam(p), lam(q));
-            grad[0] += u[i] * (b.y - c.y) / area2;
-            grad[1] += u[i] * (c.x - b.x) / area2;
-            if l0.abs() < 1e-12 && l1.abs() < 1e-12 {
-                weight = 0.5;
-                continue;
-            }
-            if (l1 - l0).abs() < 1e-300 {
-                if l0 < 0.0 {
-                    hi = -1.0;
-                }
-            } else {
-                let s = -l0 / (l1 - l0);
-                if l1 > l0 {
-                    lo = lo.max(s);
-                } else {
-                    hi = hi.min(s);
-                }
-            }
-        }
-        if hi > lo {
-            let s = 0.5 * (lo + hi);
-            let m = Point2::new(p.x + s * (q.x - p.x), p.y + s * (q.y - p.y));
-            total +=
-                -eps(m) * (grad[0] * normal[0] + grad[1] * normal[1]) * (hi - lo) * len * weight;
-        }
-    }
-    total
-}
-
 #[test]
 fn microstrip_gauss_law_matches_the_extracted_capacitance() {
     // Half model x ≥ 0: the rectangular contour at distance d around the half strip
@@ -159,43 +107,36 @@ fn microstrip_gauss_law_matches_the_extracted_capacitance() {
     let (w, h, er, v) = (1.9e-3, 1e-3, 4.4, 2.0);
     let model = microstrip(w, h, 0.0, er, 1.0).unwrap();
     let c = model.solve().unwrap().c_f_per_m;
-    let maps = model
-        .field_map_observed(0, v, FieldQuantity::ElectricField, None, &mut |_| {
+    let (maps, g) = model
+        .field_map_gauss_observed(0, v, FieldQuantity::ElectricField, None, &mut |_| {
             Control::Continue
         })
         .unwrap();
     let n = &maps.nodal;
     assert_eq!(n.quantity, FieldQuantity::Potential);
     assert!((n.max - v).abs() < 1e-9 && n.min.abs() < 1e-9);
-    let eps = |p: Point2| EPSILON_0 * if p.y < h { er } else { 1.0 };
-    let samples = 41;
-    let mut q_sum = 0.0;
-    for k in 0..samples {
-        let d = h * (0.3 + 0.4 * k as f64 / (samples - 1) as f64);
-        let (x1, y0, y1) = (0.5 * w + d, h - d, h + d);
-        let q_half = flux(
-            n,
-            Point2::new(0.0, y0),
-            Point2::new(x1, y0),
-            [0.0, -1.0],
-            eps,
-        ) + flux(n, Point2::new(x1, y0), Point2::new(x1, y1), [1.0, 0.0], eps)
-            + flux(
-                n,
-                Point2::new(x1, y1),
-                Point2::new(0.0, y1),
-                [0.0, 1.0],
-                eps,
-            );
-        q_sum += 2.0 * q_half;
-    }
-    let q = q_sum / samples as f64;
+    // The C' of the Gauss check is the one of `solve` (same mesh, same solve).
+    assert!(
+        (g.c_f_per_m / c - 1.0).abs() < 1e-9,
+        "{} vs {c}",
+        g.c_f_per_m
+    );
+    let q = g.charge_c_per_m;
     let rel_c = q / (c * v) - 1.0;
+    assert!(
+        (g.mismatch - rel_c).abs() < 1e-9,
+        "{} vs {rel_c}",
+        g.mismatch
+    );
     let rel_hj = q / (hammerstad_jensen_c(w, h, er) * v) - 1.0;
     eprintln!("microstrip Gauss: rel to C' {rel_c:.2e}, rel to H-J {rel_hj:.2e}");
     assert!(rel_c.abs() < 0.01, "{rel_c}");
     // H-J (0.2 % in ε_eff) plus the default-mesh error of C' (≤ 0.6 %, unit tests).
     assert!(rel_hj.abs() < 0.01, "{rel_hj}");
+    // Gauss's law holds for every voltage: Q' is linear in V.
+    let g5 = model.gauss_law(0, 5.0).unwrap();
+    assert!((g5.charge_c_per_m / (2.5 * q) - 1.0).abs() < 1e-9);
+    assert!(model.gauss_law(0, 0.0).is_err());
     // The map is |E| per triangle on the same mesh, the plain field map is the same.
     assert_eq!(maps.map.triangles, n.triangles);
     let plain = model

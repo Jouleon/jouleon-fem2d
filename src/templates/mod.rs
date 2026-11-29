@@ -35,7 +35,7 @@ pub use eddy::{
     two_wire, EddyCurrentModel, EddyCurrentResult, EddyDiscretization, RacPoint,
 };
 pub use inductance::{coax_inductance, toroid_top_view, InductanceModel, InductanceResult};
-pub use microstrip::{microstrip, MicrostripModel, MicrostripResult};
+pub use microstrip::{microstrip, MicrostripGauss, MicrostripModel, MicrostripResult};
 
 /// Segments of a full circle at fineness 1.
 pub(crate) const CIRCLE_SEGMENTS: f64 = 256.0;
