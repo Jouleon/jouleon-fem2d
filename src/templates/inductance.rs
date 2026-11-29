@@ -3,9 +3,11 @@
 use jouleon_core::Result;
 
 use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
+use crate::field_map::{magnetostatic_field_map, FieldMap, FieldQuantity};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, RegionId};
 use crate::magnetostatics::{
-    coil_dc_resistance, inductance_matrix, Coil, CoilPart, InductanceMatrix, MagnetostaticProblem,
+    coil_dc_resistance, inductance_matrix, vector_potential, Coil, CoilPart, InductanceMatrix,
+    MagnetostaticProblem,
 };
 use crate::mesh::{mesh_geometry, MeshOptions};
 
@@ -85,6 +87,38 @@ impl InductanceModel {
             r_dc_ohm_per_m: r_dc,
             length_z: self.length_z,
         })
+    }
+
+    /// Field map ([`magnetostatic_field_map`]: |B| in T or A_z in Wb/m) on the template mesh
+    /// after `refinements` uniform refinements (as [`InductanceModel::solve_refined`]) for the
+    /// coil currents `currents` (A per turn, one per coil, DC); with `max_triangles` decimated
+    /// for display ([`FieldMap::decimate`]).
+    ///
+    /// Errors: as [`InductanceModel::solve_refined`], [`vector_potential`],
+    /// [`magnetostatic_field_map`] and [`FieldMap::decimate`].
+    pub fn field_map(
+        &self,
+        refinements: u32,
+        currents: &[f64],
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+    ) -> Result<FieldMap> {
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        let a = vector_potential(
+            &MagnetostaticProblem {
+                mesh: &mesh,
+                mu_r: &self.mu_r,
+                coils: &self.coils,
+                dirichlet: &self.dirichlet,
+            },
+            currents,
+        )?;
+        let map = magnetostatic_field_map(&mesh, &a, quantity, refinements)?;
+        match max_triangles {
+            Some(n) => map.decimate(n),
+            None => Ok(map),
+        }
     }
 }
 
