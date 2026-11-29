@@ -86,6 +86,80 @@ pub struct MicrostripResult {
     pub triangles: usize,
 }
 
+/// Gauss's-law check of one microstrip solve (full line), from
+/// [`MicrostripModel::gauss_law`] or [`MicrostripModel::field_map_gauss_observed`].
+///
+/// Gauss's law: the free charge on the strip is the flux of D = −ε·∇φ through any closed
+/// contour around it, Q' = ∮ D·n ds, and Q' = C'·V by the definition of capacitance. For P1 the
+/// contour flux converges with the field, the residual C' with its square, so `mismatch`
+/// measures the field error (reference case `field2d/microstrip-field-gauss`: |mismatch| ≤ 1 %).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicrostripGauss {
+    /// Strip charge per unit length Q' = ∮ D·n ds in C/m (full line): the flux of the P1 field
+    /// through rectangles around the strip at distance d, averaged over d ∈ [0.3·h, 0.7·h].
+    pub charge_c_per_m: f64,
+    /// Capacitance per unit length C' in F/m of the same solve (residual charge at the strip
+    /// vertices divided by V; equals [`MicrostripResult::c_f_per_m`] of the same mesh).
+    pub c_f_per_m: f64,
+    /// Q'/(C'·V) − 1 (dimensionless).
+    pub mismatch: f64,
+}
+
+/// Number of contours of the band average in [`MicrostripGauss::charge_c_per_m`] (count).
+const GAUSS_CONTOURS: usize = 41;
+
+/// ∫ D·n ds = ∫ −ε·∇φ·n ds along the straight segment p → q (m) with the unit normal `normal`,
+/// exact for the P1 field φ (V) with ε (F/m) per triangle: the segment is clipped against every
+/// triangle; a piece on a mesh edge counts half for each of its two triangles.
+fn segment_flux(
+    mesh: &Mesh,
+    phi: &[f64],
+    eps: &[f64],
+    p: Point2,
+    q: Point2,
+    normal: [f64; 2],
+) -> f64 {
+    let len = (q.x - p.x).hypot(q.y - p.y);
+    let mut total = 0.0;
+    for (t, tri) in mesh.triangles.iter().enumerate() {
+        let v = tri.map(|i| mesh.vertices[i]);
+        let u = tri.map(|i| phi[i]);
+        let area2 = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+        // Barycentric λ_i(s) along the segment is affine in s ∈ [0, 1]: clip to all λ_i ≥ 0.
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        let mut grad = [0.0; 2];
+        let mut weight = 1.0;
+        for i in 0..3 {
+            let (b, c) = (v[(i + 1) % 3], v[(i + 2) % 3]);
+            let lam = |x: Point2| ((b.x - x.x) * (c.y - x.y) - (c.x - x.x) * (b.y - x.y)) / area2;
+            let (l0, l1) = (lam(p), lam(q));
+            grad[0] += u[i] * (b.y - c.y) / area2;
+            grad[1] += u[i] * (c.x - b.x) / area2;
+            if l0.abs() < 1e-12 && l1.abs() < 1e-12 {
+                weight = 0.5;
+                continue;
+            }
+            if (l1 - l0).abs() < 1e-300 {
+                if l0 < 0.0 {
+                    hi = -1.0;
+                }
+            } else {
+                let s = -l0 / (l1 - l0);
+                if l1 > l0 {
+                    lo = lo.max(s);
+                } else {
+                    hi = hi.min(s);
+                }
+            }
+        }
+        if hi > lo {
+            total +=
+                -eps[t] * (grad[0] * normal[0] + grad[1] * normal[1]) * (hi - lo) * len * weight;
+        }
+    }
+    total
+}
+
 /// Microstrip template: strip `width` w (m) on a substrate of thickness `height` h (m) and
 /// relative permittivity `eps_r`, zero strip thickness (`strip_thickness` must be 0 m).
 ///
@@ -333,24 +407,130 @@ impl MicrostripModel {
         max_triangles: Option<usize>,
         observer: Observer<'_>,
     ) -> Result<FieldMaps> {
+        let mut t = Tracker::new(observer, 1);
+        let (mesh, _, phi, _) = self.potential_at(refinements, voltage, &mut t)?;
+        let maps = self.maps(&mesh, phi, refinements, quantity, max_triangles)?;
+        t.finish()?;
+        Ok(maps)
+    }
+
+    /// As [`MicrostripModel::field_map_observed`], plus the Gauss's-law check
+    /// ([`MicrostripGauss`]) of the same solve on the full (not decimated) mesh.
+    ///
+    /// Errors: those of [`MicrostripModel::field_map_observed`].
+    pub fn field_map_gauss_observed(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+        observer: Observer<'_>,
+    ) -> Result<(FieldMaps, MicrostripGauss)> {
+        let mut t = Tracker::new(observer, 1);
+        let (mesh, k, phi, strip) = self.potential_at(refinements, voltage, &mut t)?;
+        let gauss = self.gauss_of(&mesh, &k, &phi, &strip, voltage)?;
+        let maps = self.maps(&mesh, phi, refinements, quantity, max_triangles)?;
+        t.finish()?;
+        Ok((maps, gauss))
+    }
+
+    /// Gauss's-law check of the solve with the strip at `voltage` (V, finite and ≠ 0) after
+    /// `refinements` uniform refinements: [`MicrostripGauss`].
+    ///
+    /// Errors: as [`MicrostripModel::field_map`]; [`Error::InvalidParameter`] for
+    /// `voltage` = 0 V (the mismatch is undefined).
+    pub fn gauss_law(&self, refinements: u32, voltage: f64) -> Result<MicrostripGauss> {
+        unobserved(1, |t| {
+            let (mesh, k, phi, strip) = self.potential_at(refinements, voltage, t)?;
+            self.gauss_of(&mesh, &k, &phi, &strip, voltage)
+        })
+    }
+
+    /// Mesh, stiffness matrix, nodal potential φ in V with the strip at `voltage` (V) and the
+    /// strip vertices.
+    fn potential_at(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        t: &mut Tracker<'_>,
+    ) -> Result<(Mesh, CsrMatrix, Vec<f64>, Vec<usize>)> {
         if !voltage.is_finite() {
             return Err(Error::InvalidParameter(format!(
                 "voltage must be finite, got {voltage} V"
             )));
         }
-        let mut t = Tracker::new(observer, 1);
         let mesh = self.refined_mesh(refinements)?;
         t.report(0.0, 0)?;
-        let (_, phi, _) = self.half_potential(&mesh, self.eps_r, &mut t)?;
+        let (k, phi, strip) = self.half_potential(&mesh, self.eps_r, t)?;
         let phi: Vec<f64> = phi.into_iter().map(|p| p * voltage).collect();
+        Ok((mesh, k, phi, strip))
+    }
+
+    /// Element map and nodal potential of φ (V), decimated with `max_triangles`.
+    fn maps(
+        &self,
+        mesh: &Mesh,
+        phi: Vec<f64>,
+        refinements: u32,
+        quantity: FieldQuantity,
+        max_triangles: Option<usize>,
+    ) -> Result<FieldMaps> {
         let levels = BUILT_IN_REFINEMENTS + refinements;
-        let maps = FieldMaps {
-            map: electrostatic_field_map(&mesh, &phi, quantity, levels)?,
-            nodal: NodalField::new(&mesh, FieldQuantity::Potential, phi, levels)?,
+        FieldMaps {
+            map: electrostatic_field_map(mesh, &phi, quantity, levels)?,
+            nodal: NodalField::new(mesh, FieldQuantity::Potential, phi, levels)?,
         }
-        .decimated(max_triangles)?;
-        t.finish()?;
-        Ok(maps)
+        .decimated(max_triangles)
+    }
+
+    /// [`MicrostripGauss`] of the half-model solution φ (V) at `voltage` (V).
+    fn gauss_of(
+        &self,
+        mesh: &Mesh,
+        k: &CsrMatrix,
+        phi: &[f64],
+        strip: &[usize],
+        voltage: f64,
+    ) -> Result<MicrostripGauss> {
+        if voltage == 0.0 {
+            return Err(Error::InvalidParameter(
+                "the Gauss's-law check needs a voltage other than 0 V".into(),
+            ));
+        }
+        // C' of the same solve: residual (energy-consistent) charge at the strip vertices,
+        // full line = 2 × half model, divided by the voltage.
+        let r = k.mul_vec(phi)?;
+        let c = 2.0 * strip.iter().map(|&v| r[v]).sum::<f64>() / voltage;
+        // Q' = ∮ D·n ds on rectangles at distance d around the half strip, closed by the
+        // symmetry plane x = 0 (no normal flux), averaged over GAUSS_CONTOURS values of d in
+        // [0.3·h, 0.7·h] (band form of the identity: O(h²) instead of the O(h) of one line).
+        let (a, h) = (0.5 * self.width, self.height);
+        let eps: Vec<f64> = mesh
+            .triangle_materials
+            .iter()
+            .map(|&m| EPSILON_0 * if m == MaterialId(0) { self.eps_r } else { 1.0 })
+            .collect();
+        let mut q_sum = 0.0;
+        for i in 0..GAUSS_CONTOURS {
+            let d = h * (0.3 + 0.4 * i as f64 / (GAUSS_CONTOURS - 1) as f64);
+            let (x1, y0, y1) = (a + d, h - d, h + d);
+            let p = [
+                Point2::new(0.0, y0),
+                Point2::new(x1, y0),
+                Point2::new(x1, y1),
+                Point2::new(0.0, y1),
+            ];
+            let half = segment_flux(mesh, phi, &eps, p[0], p[1], [0.0, -1.0])
+                + segment_flux(mesh, phi, &eps, p[1], p[2], [1.0, 0.0])
+                + segment_flux(mesh, phi, &eps, p[2], p[3], [0.0, 1.0]);
+            q_sum += 2.0 * half;
+        }
+        let q = q_sum / GAUSS_CONTOURS as f64;
+        Ok(MicrostripGauss {
+            charge_c_per_m: q,
+            c_f_per_m: c,
+            mismatch: q / (c * voltage) - 1.0,
+        })
     }
 
     /// Stiffness matrix (with the Robin term), the potential at 1 V on the strip and the strip
