@@ -16,7 +16,11 @@
 //! uniformly ([`crate::mesh::Mesh::refine_uniform`], each triangle split into four children
 //! 4t … 4t + 3) is mapped back onto the coarser parent mesh, the parent value being the
 //! area-weighted mean of its four children (the integral over the children is kept). No
-//! triangle is merged geometrically, so region boundaries stay exact.
+//! triangle is merged geometrically, so region boundaries stay exact. Near curved boundaries
+//! ([`crate::mesh::Mesh::refine_uniform_on_circles`]) the children's midpoints lie on the
+//! circle, so the straight parent misses the chord sag and [`FieldMap::integral`] of the
+//! decimated map differs from the fine one by about that area fraction (≈ 1e-3 for a skin
+//! layer on a 128-segment circle): fine for display, not for loss extraction.
 //!
 //! Reference: Brenner & Scott, *The Mathematical Theory of Finite Element Methods*, 3rd ed.,
 //! Springer 2008, §0.4 (P1 gradients are constant per element).
@@ -183,7 +187,8 @@ impl FieldMap {
     /// merges the four children of every parent triangle (area-weighted mean value) for one
     /// refinement level after the other ([`FieldMap::refinement_levels`] levels are available).
     /// If even the base mesh has more than `max_triangles` triangles, the base-mesh map is
-    /// returned (decimation never changes the geometry of the base mesh).
+    /// returned (decimation never changes the geometry of the base mesh). The integral is kept
+    /// exactly only on straight-edged parents; see the module docs for curved boundaries.
     ///
     /// Errors ([`Error::InvalidParameter`]): `max_triangles` = 0, a map whose triangles do not
     /// have the child structure of a uniform refinement for the claimed levels.

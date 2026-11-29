@@ -412,7 +412,11 @@ fn l2_rel(map: &FieldMap, g: &impl Fn(Point2) -> f64) -> f64 {
 #[test]
 fn eddy_field_map_decimation_keeps_the_loss() {
     // Field of the refinement-1 solve shown on the template mesh: the total loss is kept up
-    // to the area difference of the curved boundary triangles (chord sag, < 1e-3).
+    // to the area difference of the curved boundary triangles (chord sag). The children of
+    // the N = 128 wire-surface triangles cover the 2N-gon, the parents only the N-gon:
+    // ΔA = A_2N − A_N ≈ π³a²/(2N²). Nearly all of it lies in the skin layer at the surface,
+    // where p ≈ p(a), and P' ≈ p(a)·2πa·δ/2 (|J|² decays like e^{−2s/δ}), so
+    // ΔP'/P' ≈ π²·a/(2N²·δ) = 1.44e-3 at a/δ = 4.79 (observed −1.24e-3). Tolerance 2.5e-3.
     let model = round_wire(1e-3, 1e-2, SIGMA, 1.0, 0.5).unwrap();
     let f = 1e5;
     let fine = model
@@ -443,7 +447,7 @@ fn eddy_field_map_decimation_keeps_the_loss() {
     }
     let e = rel(coarse.integral(), fine.integral());
     eprintln!("decimated loss integral rel {e:.2e}");
-    assert!(e.abs() < 1e-2, "{e:e}");
+    assert!(e.abs() < 2.5e-3, "{e:e}");
     assert!(model
         .field_map(f, 0, FieldQuantity::FluxDensity, 1.0, None)
         .is_err());

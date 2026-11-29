@@ -897,7 +897,8 @@ pub fn two_wire(
 /// Proc. IEE 113 (8), 1966, pp. 1387–1394; Δ = d/δ): R'_dc = m/(σ·d·b),
 /// F_R = Δ·[(sinh 2Δ + sin 2Δ)/(cosh 2Δ − cos 2Δ) + 2(m² − 1)/3·(sinh Δ − sin Δ)/(cosh Δ + cos Δ)];
 /// at DC L' = μ0/b·[d·Σ_k((k − 1)² + (k − 1) + 1/3) + g·Σ_{k<m} k²].
-/// Mesh: each foil graded by δ from both surfaces (module docs).
+/// Mesh: each foil graded by δ from both surfaces (module docs). Material (`sigma` in S/m,
+/// relative `mu_r` of the foils) and fineness as for [`round_wire`].
 ///
 /// Errors ([`Error::InvalidParameter`]): `layers` not in 1 … [`MAX_FOIL_LAYERS`], a thickness
 /// or width not finite and > 0, a gap not finite and ≥ 0, σ, μ_r or fineness out of range.
