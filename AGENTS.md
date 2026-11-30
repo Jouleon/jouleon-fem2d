@@ -4,7 +4,7 @@ Owner role: `fem2d` · Full instructions: [docs/agents/implementation/fem2d.md](
 
 - 2D finite-element field solver (planar and axisymmetric): geometry, mesh, later assembly,
   solve and post-processing. Physics lives here and in `jouleon-core` only.
-- No I/O, no threads, no global state, no printing. Must build for Android, iOS and wasm32.
+- No I/O, no threads, no global state, no printing. Must build for Android and wasm32 (iOS later).
 - Geometry in m, areas in m², SI everywhere; units in every public doc comment.
 - Pure Rust only: meshing uses `spade` (MIT/Apache-2.0). No Triangle, no linked Gmsh/GetDP/Elmer.
 - Every extraction function gets a closed-form check and a mesh convergence test.
