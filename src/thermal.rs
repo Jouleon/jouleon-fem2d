@@ -458,15 +458,19 @@ pub(crate) fn solve_thermal_tracked(
 
     // Region means.
     let mut regions: Vec<(RegionId, f64, f64)> = Vec::new();
-    for t in 0..nt {
-        let r = mesh.triangle_regions[t];
-        let mean = mesh.triangles[t].iter().map(|&v| temps[v]).sum::<f64>() / 3.0;
+    for ((tri, &r), &area) in mesh
+        .triangles
+        .iter()
+        .zip(&mesh.triangle_regions)
+        .zip(&areas)
+    {
+        let mean = tri.iter().map(|&v| temps[v]).sum::<f64>() / 3.0;
         match regions.iter_mut().find(|x| x.0 == r) {
             Some(x) => {
-                x.1 += mean * areas[t];
-                x.2 += areas[t];
+                x.1 += mean * area;
+                x.2 += area;
             }
-            None => regions.push((r, mean * areas[t], areas[t])),
+            None => regions.push((r, mean * area, area)),
         }
     }
     regions.sort_by_key(|x| x.0);
