@@ -60,6 +60,10 @@ use crate::geometry::{
 use crate::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::templates::{circle_segments, refine_uniform_on_circles, MAX_STEINER_POINTS};
+use crate::thermal::{
+    BoundarySelection as ThermalSelection, ThermalBoundary, ThermalCondition, ThermalProblem,
+};
+use crate::transient::{TransientProblem, Winding};
 
 /// Version of the JSON layout of [`CustomModel`] that this crate reads and writes.
 pub const CUSTOM_MODEL_VERSION: u32 = 1;
@@ -222,19 +226,37 @@ pub enum BoundarySelection {
     },
 }
 
-/// Type of a boundary condition (JSON: `{"type": "dirichlet", "value": 0.0}` or
-/// `{"type": "neumann"}`).
+/// Type of a boundary condition (JSON: `{"type": "dirichlet", "value": 0.0}`,
+/// `{"type": "neumann"}`, `{"type": "convection", "h": 10.0, "t_amb": 25.0}` or
+/// `{"type": "fixed_temperature", "t": 40.0}`).
+///
+/// `convection` and `fixed_temperature` are heat-conduction (F6) conditions: the magnetic and
+/// electrostatic formulations ignore them (natural boundary there), so one model can carry the
+/// A = 0 wall of F3 and the thermal boundaries of F6 (see [`BuiltModel::thermal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BoundaryKind {
     /// Fixed potential. The unit is that of the formulation's unknown: A_z in Wb/m (F2, F3,
-    /// only 0 is supported: flux wall), temperature in °C (F6). Finite.
+    /// only 0 is supported: flux wall), temperature in °C (F6, only in a model without
+    /// `convection` and `fixed_temperature` conditions). Finite.
     Dirichlet {
         /// Fixed value (unit of the formulation's unknown, see above).
         value: f64,
     },
     /// Natural boundary (zero normal flux); the same as no condition.
     Neumann,
+    /// Convection (Robin, F6 only): −λ·∂T/∂n = h·(T − T_amb).
+    Convection {
+        /// Heat transfer coefficient h in W/(m²·K) (finite, > 0).
+        h: f64,
+        /// Ambient (fluid) temperature T_amb in °C (finite, above −273.15 °C).
+        t_amb: f64,
+    },
+    /// Fixed temperature (F6 only), e.g. a heat sink.
+    FixedTemperature {
+        /// Temperature in °C (finite, above −273.15 °C).
+        t: f64,
+    },
 }
 
 /// Current direction of a conductor (JSON: `"positive"` or `"negative"`).
@@ -385,6 +407,17 @@ fn check_finite(v: f64, what: &str) -> Result<()> {
         Ok(())
     } else {
         invalid(format!("{what} must be finite, got {v}"))
+    }
+}
+
+/// Checks a temperature in °C: finite and above absolute zero (−273.15 °C).
+fn check_temperature(t: f64, what: &str) -> Result<()> {
+    if t.is_finite() && t > -273.15 {
+        Ok(())
+    } else {
+        invalid(format!(
+            "{what} must be finite and above -273.15 °C, got {t}"
+        ))
     }
 }
 
@@ -1029,8 +1062,23 @@ impl BuiltModel {
                     b.name
                 ));
             }
-            if let BoundaryKind::Dirichlet { value } = b.condition {
-                check_finite(value, &format!("boundary condition '{}' value", b.name))?;
+            match b.condition {
+                BoundaryKind::Dirichlet { value } => {
+                    check_finite(value, &format!("boundary condition '{}' value", b.name))?;
+                }
+                BoundaryKind::Neumann => {}
+                BoundaryKind::Convection { h, t_amb } => {
+                    if !(h > 0.0 && h.is_finite()) {
+                        return invalid(format!(
+                            "boundary condition '{}': h must be finite and > 0 W/(m²·K), got {h}",
+                            b.name
+                        ));
+                    }
+                    check_temperature(t_amb, &format!("boundary condition '{}' t_amb", b.name))?;
+                }
+                BoundaryKind::FixedTemperature { t } => {
+                    check_temperature(t, &format!("boundary condition '{}' t", b.name))?;
+                }
             }
             let sel = self.selection(&b.on).map_err(|e| match e {
                 Error::InvalidParameter(m) => {
@@ -1359,5 +1407,382 @@ impl BuiltModel {
             conductors: &self.conductor_electrodes,
             ground: &self.ground,
         })
+    }
+}
+
+/// The heat-conduction (F6) data of a custom model (owned), from [`BuiltModel::thermal`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomThermal {
+    /// Thermal conductivity λ in W/(m·K) per meshed material.
+    pub lambda: Vec<(MaterialId, f64)>,
+    /// Heat source density q in W/m³ per meshed material (0 where not given).
+    pub q: Vec<(MaterialId, f64)>,
+    /// The thermal boundary conditions, in model order.
+    pub boundaries: Vec<ThermalBoundary>,
+    /// Names of the boundary conditions behind [`CustomThermal::boundaries`] (same order).
+    pub boundary_names: Vec<String>,
+}
+
+impl CustomThermal {
+    /// The F6 problem on `mesh` (the model's mesh, [`BuiltModel::mesh`]) with an optional
+    /// extra heat source density per triangle in W/m³ (e.g.
+    /// [`crate::thermal::eddy_heat_source`]).
+    pub fn problem<'a>(
+        &'a self,
+        mesh: &'a Mesh,
+        q_triangle: Option<&'a [f64]>,
+    ) -> ThermalProblem<'a> {
+        ThermalProblem {
+            mesh,
+            lambda: &self.lambda,
+            q: &self.q,
+            q_triangle,
+            boundaries: &self.boundaries,
+        }
+    }
+}
+
+/// The transient (F5) data of a custom model (owned), from [`BuiltModel::transient`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomTransient {
+    /// μ_r (dimensionless) per meshed material.
+    pub mu_r: Vec<(MaterialId, f64)>,
+    /// σ in S/m per meshed material.
+    pub sigma: Vec<(MaterialId, f64)>,
+    /// The windings (ports) in the order asked for.
+    pub windings: Vec<Winding>,
+    /// Boundary with A = 0 (as F3, [`BuiltModel::dirichlet_boundary`]).
+    pub dirichlet: DirichletBoundary,
+    /// Model depth l_z in m.
+    pub length_z: f64,
+}
+
+impl CustomTransient {
+    /// The F5 problem on `mesh` (the model's mesh, [`BuiltModel::mesh`]).
+    pub fn problem<'a>(&'a self, mesh: &'a Mesh) -> TransientProblem<'a> {
+        TransientProblem {
+            mesh,
+            mu_r: &self.mu_r,
+            sigma: &self.sigma,
+            windings: &self.windings,
+            dirichlet: &self.dirichlet,
+            length_z: self.length_z,
+        }
+    }
+}
+
+impl BuiltModel {
+    /// The heat-conduction (F6, planar) data: λ and q per material and the thermal boundary
+    /// conditions. These are the `convection` and `fixed_temperature` conditions; a model
+    /// without any of them uses its `dirichlet` conditions as fixed temperatures (value in
+    /// °C) instead. `neumann` conditions are adiabatic (no entry). A shape selection acts on
+    /// the domain-boundary edges of the shape's region, a segment on the domain-boundary edges
+    /// on it.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): axisymmetric model, a meshed material without λ,
+    /// no thermal boundary condition (the temperature would not be fixed), a Dirichlet
+    /// temperature below −273.15 °C.
+    pub fn thermal(&self) -> Result<CustomThermal> {
+        self.require_planar("F6 heat conduction")?;
+        let lambda = self.material_table(MaterialProperty::Lambda)?;
+        let q = self.material_table(MaterialProperty::HeatSource)?;
+        let bcs = &self.model.boundary_conditions;
+        let thermal_only = bcs.iter().any(|b| {
+            matches!(
+                b.condition,
+                BoundaryKind::Convection { .. } | BoundaryKind::FixedTemperature { .. }
+            )
+        });
+        let mut boundaries = Vec::new();
+        let mut boundary_names = Vec::new();
+        for b in bcs {
+            let condition = match b.condition {
+                BoundaryKind::Convection { h, t_amb } => {
+                    ThermalCondition::Convection { h, t_amb_c: t_amb }
+                }
+                BoundaryKind::FixedTemperature { t } => {
+                    ThermalCondition::FixedTemperature { t_c: t }
+                }
+                BoundaryKind::Dirichlet { value } if !thermal_only => {
+                    check_temperature(value, &format!("boundary condition '{}' value", b.name))?;
+                    ThermalCondition::FixedTemperature { t_c: value }
+                }
+                _ => continue,
+            };
+            let selection = match self.selection(&b.on)? {
+                DirichletBoundary::Regions(r) => ThermalSelection::Regions(r),
+                DirichletBoundary::Segment { from, to } => ThermalSelection::Segment { from, to },
+            };
+            boundaries.push(ThermalBoundary {
+                selection,
+                condition,
+            });
+            boundary_names.push(b.name.clone());
+        }
+        if boundaries.is_empty() {
+            return invalid(
+                "missing boundary condition: F6 needs at least one convection or \
+                 fixed_temperature (or dirichlet) boundary condition"
+                    .into(),
+            );
+        }
+        Ok(CustomThermal {
+            lambda,
+            q,
+            boundaries,
+            boundary_names,
+        })
+    }
+
+    /// The transient magnetodynamic (F5, planar) data with one winding (circuit port) per
+    /// entry of `windings` = (coil name, R_s in Ω): the coil's solid conductors become solid
+    /// winding conductors (eddy currents), its stranded conductors stranded parts with their
+    /// turns; R_s is the DC resistance of the stranded parts and leads for the model depth
+    /// ([`Winding::r_dc`]). Conducting regions of coils that are not listed float (zero net
+    /// current, as in [`BuiltModel::eddy_problem`]). A = 0 on the F3 Dirichlet boundary.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): axisymmetric model, no winding, an unknown or
+    /// repeated coil, the errors of [`BuiltModel::dirichlet_boundary`]; R_s and turns are
+    /// checked by [`crate::transient::FieldCircuitDevice::new`].
+    pub fn transient(&self, windings: &[(String, f64)]) -> Result<CustomTransient> {
+        self.require_planar("F5 transient magnetodynamics")?;
+        if windings.is_empty() {
+            return invalid("F5 needs at least one winding (coil)".into());
+        }
+        let mut out = Vec::with_capacity(windings.len());
+        for (i, (coil, r_dc)) in windings.iter().enumerate() {
+            self.coil_index(coil)?;
+            if windings[..i].iter().any(|(c, _)| c == coil) {
+                return invalid(format!("coil '{coil}' is listed twice as a winding"));
+            }
+            let mut w = Winding {
+                solid: Vec::new(),
+                stranded: Vec::new(),
+                r_dc: *r_dc,
+            };
+            for c in &self.model.conductors {
+                if c.coil.as_deref().unwrap_or(&c.name) != coil {
+                    continue;
+                }
+                let regions = self.region_ids(&c.shapes)?;
+                let positive = c.direction == Direction::Positive;
+                match c.kind {
+                    ConductorKind::Solid => w.solid.push(EddyConductor { regions, positive }),
+                    ConductorKind::Stranded { turns } => w.stranded.push(CoilPart {
+                        regions,
+                        turns,
+                        positive,
+                    }),
+                }
+            }
+            out.push(w);
+        }
+        let ModelKind::Planar { length_z } = self.geometry.kind else {
+            return invalid("F5 transient magnetodynamics needs a planar model".into());
+        };
+        Ok(CustomTransient {
+            mu_r: self.mu_r.clone(),
+            sigma: self.sigma.clone(),
+            windings: out,
+            dirichlet: self.dirichlet_boundary()?.clone(),
+            length_z,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! F6 and F5 builders against closed forms (Incropera §3.5 for the heated cylinder; the
+    //! coax inductance of Grover / the `stranded_coax_loop` template docs). Expected values
+    //! are closed forms, never results of the code under test.
+
+    use super::*;
+    use crate::constants::MU_0;
+    use crate::thermal::solve_thermal;
+    use crate::transient::run_current_driven;
+    use std::f64::consts::PI;
+
+    /// Copper-like rod of radius 5 mm, λ = 2 W/(m·K), q = 1e6 W/m³, with the given boundary
+    /// conditions on its surface (plus an unused magnetic wall where asked).
+    fn rod(conditions: &[(&str, BoundaryKind)]) -> CustomModel {
+        let json = serde_json::json!({
+            "version": 1,
+            "model_kind": { "kind": "planar", "length_z": 1.0 },
+            "materials": [ { "name": "m", "lambda": 2.0, "q": 1e6, "sigma": 5.8e7 } ],
+            "shapes": [
+                { "name": "rod", "material": "m", "type": "circle", "center": [0.0, 0.0], "radius": 5e-3 }
+            ]
+        });
+        let mut m: CustomModel = serde_json::from_value(json).unwrap();
+        m.boundary_conditions = conditions
+            .iter()
+            .map(|(n, k)| BoundaryCondition {
+                name: (*n).into(),
+                on: BoundarySelection::Shape("rod".into()),
+                condition: *k,
+            })
+            .collect();
+        m
+    }
+
+    fn centre_temperature(m: &CustomModel) -> (f64, CustomThermal) {
+        let built = m.build().unwrap();
+        let th = built.thermal().unwrap();
+        let s = solve_thermal(&th.problem(built.mesh(), None)).unwrap();
+        (
+            s.temperature_at(built.mesh(), Point2::new(0.0, 0.0))
+                .unwrap(),
+            th,
+        )
+    }
+
+    #[test]
+    fn heated_cylinder_with_fixed_surface_temperature_matches_closed_form() {
+        // T(0) = T_s + q·R²/(4λ) = 40 + 1e6·25e-6/8 = 43.125 °C (Incropera §3.5).
+        let (t0, th) = centre_temperature(&rod(&[(
+            "skin",
+            BoundaryKind::FixedTemperature { t: 40.0 },
+        )]));
+        let rise = 1e6 * 25e-6 / 8.0;
+        assert!(((t0 - 40.0) / rise - 1.0).abs() < 0.01, "T(0) = {t0}");
+        assert_eq!(th.boundary_names, vec!["skin".to_string()]);
+        // A model with only Dirichlet conditions uses them as temperatures.
+        let (t0, _) =
+            centre_temperature(&rod(&[("skin", BoundaryKind::Dirichlet { value: 40.0 })]));
+        assert!(((t0 - 40.0) / rise - 1.0).abs() < 0.01, "T(0) = {t0}");
+    }
+
+    #[test]
+    fn heated_cylinder_with_convection_matches_closed_form() {
+        // Surface: T_s = T_amb + q·R/(2h) (energy balance q·πR² = h·2πR·(T_s − T_amb));
+        // T(0) = T_s + q·R²/(4λ). The A = 0 wall (Dirichlet 0) is ignored by F6 because the
+        // model has a thermal-only condition.
+        let (h, t_amb, q, r, lambda) = (50.0, 25.0, 1e6, 5e-3, 2.0);
+        let (t0, th) = centre_temperature(&rod(&[
+            ("wall", BoundaryKind::Dirichlet { value: 0.0 }),
+            ("air", BoundaryKind::Convection { h, t_amb }),
+        ]));
+        let expected = t_amb + q * r / (2.0 * h) + q * r * r / (4.0 * lambda);
+        assert!(
+            ((t0 - t_amb) / (expected - t_amb) - 1.0).abs() < 0.01,
+            "T(0) = {t0}, {expected}"
+        );
+        assert_eq!(th.boundary_names, vec!["air".to_string()]);
+    }
+
+    #[test]
+    fn thermal_inputs_are_checked() {
+        let bad_h = rod(&[(
+            "air",
+            BoundaryKind::Convection {
+                h: 0.0,
+                t_amb: 25.0,
+            },
+        )]);
+        assert!(format!("{:?}", bad_h.build().unwrap_err()).contains("h must be"));
+        let bad_t = rod(&[("s", BoundaryKind::FixedTemperature { t: -300.0 })]);
+        assert!(format!("{:?}", bad_t.build().unwrap_err()).contains("-273.15"));
+        let none = rod(&[("n", BoundaryKind::Neumann)]).build().unwrap();
+        assert!(format!("{:?}", none.thermal().unwrap_err()).contains("missing boundary"));
+        let mut no_lambda = rod(&[("s", BoundaryKind::FixedTemperature { t: 0.0 })]);
+        no_lambda.materials[0].lambda = None;
+        let e = no_lambda.build().unwrap().thermal().unwrap_err();
+        assert!(format!("{e:?}").contains("lambda"));
+        // JSON form of the new conditions.
+        let k: BoundaryKind =
+            serde_json::from_str(r#"{"type": "convection", "h": 10.0, "t_amb": 25.0}"#).unwrap();
+        assert_eq!(
+            k,
+            BoundaryKind::Convection {
+                h: 10.0,
+                t_amb: 25.0
+            }
+        );
+        let k: BoundaryKind =
+            serde_json::from_str(r#"{"type": "fixed_temperature", "t": 40.0}"#).unwrap();
+        assert_eq!(k, BoundaryKind::FixedTemperature { t: 40.0 });
+    }
+
+    /// Coax a = 1 mm, b = 3 mm, c = 4 mm with `kind` conductors (+ inner, − return), A = 0 on
+    /// the outer surface, l_z = 0.5 m.
+    fn coax(kind: &str) -> CustomModel {
+        let k = if kind == "solid" {
+            serde_json::json!({ "kind": "solid" })
+        } else {
+            serde_json::json!({ "kind": "stranded", "turns": 10.0 })
+        };
+        let mut go = serde_json::json!({ "name": "go", "coil": "loop", "shapes": ["inner"], "direction": "positive" });
+        let mut back = serde_json::json!({ "name": "back", "coil": "loop", "shapes": ["shield"], "direction": "negative" });
+        for c in [&mut go, &mut back] {
+            for (key, v) in k.as_object().unwrap() {
+                c[key] = v.clone();
+            }
+        }
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "model_kind": { "kind": "planar", "length_z": 0.5 },
+            "materials": [ { "name": "cu", "sigma": 5.8e7 }, { "name": "air" } ],
+            "shapes": [
+                { "name": "inner", "material": "cu", "type": "circle", "center": [0.0, 0.0], "radius": 1e-3 },
+                { "name": "gap", "material": "air", "type": "circle", "center": [0.0, 0.0], "radius": 3e-3 },
+                { "name": "shield", "material": "cu", "type": "circle", "center": [0.0, 0.0], "radius": 4e-3 }
+            ],
+            "boundary_conditions": [
+                { "name": "wall", "on": { "shape": "shield" }, "condition": { "type": "dirichlet", "value": 0.0 } }
+            ],
+            "conductors": [go, back],
+            "mesh": { "max_element_size": 2.5e-4 }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn stranded_coax_transient_stores_the_closed_form_energy() {
+        // Stranded windings have no eddy currents: at a constant current the field is the
+        // static one, W = ½·L·i² with L = N²·l_z·L' (coax L' of the stranded_coax_loop docs).
+        let (a, b, c, n, l_z): (f64, f64, f64, f64, f64) = (1e-3, 3e-3, 4e-3, 10.0, 0.5);
+        let (b2, c2) = (b * b, c * c);
+        let l_per_m = MU_0 / (8.0 * PI)
+            + MU_0 / (2.0 * PI) * (b / a).ln()
+            + MU_0 / (2.0 * PI)
+                * (c2 * c2 * (c / b).ln() / (c2 - b2).powi(2)
+                    - (3.0 * c2 - b2) / (4.0 * (c2 - b2)));
+        let l = n * n * l_z * l_per_m;
+        let built = coax("stranded").build().unwrap();
+        let tr = built.transient(&[("loop".into(), 0.1)]).unwrap();
+        assert_eq!(tr.windings.len(), 1);
+        assert_eq!(tr.windings[0].stranded.len(), 2);
+        assert!(tr.windings[0].solid.is_empty());
+        assert!(tr.windings[0].stranded[0].positive && !tr.windings[0].stranded[1].positive);
+        assert_eq!(tr.length_z, 0.5);
+        let rec = run_current_driven(
+            &tr.problem(built.mesh()),
+            1e-6,
+            &[vec![2.0], vec![2.0]],
+            0.0,
+        )
+        .unwrap();
+        let w = *rec.w_mag_j.last().unwrap();
+        assert!(
+            (w / (0.5 * l * 4.0) - 1.0).abs() < 0.01,
+            "W {w} vs {}",
+            0.5 * l * 4.0
+        );
+    }
+
+    #[test]
+    fn solid_coax_transient_maps_solid_conductors() {
+        let built = coax("solid").build().unwrap();
+        let tr = built.transient(&[("loop".into(), 0.0)]).unwrap();
+        let w = &tr.windings[0];
+        assert_eq!(w.solid.len(), 2);
+        assert!(w.stranded.is_empty());
+        assert_eq!(w.solid[0].regions, vec![built.region_id("inner").unwrap()]);
+        assert!(w.solid[0].positive && !w.solid[1].positive);
+        assert!(built.transient(&[]).is_err());
+        assert!(built.transient(&[("nope".into(), 0.0)]).is_err());
+        assert!(built
+            .transient(&[("loop".into(), 0.0), ("loop".into(), 0.0)])
+            .is_err());
     }
 }
