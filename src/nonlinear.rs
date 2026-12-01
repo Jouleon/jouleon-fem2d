@@ -149,6 +149,10 @@ pub struct NonlinearSolution {
     pub cg_iterations: usize,
     /// Final relative residual ‖r‖₂/‖b‖₂ (dimensionless; 0 for zero currents).
     pub relative_residual: f64,
+    /// Number of triangles with a B-H curve whose flux density |B| lies above the curve's
+    /// last point ([`BhCurve::beyond_table_b`]): there the curve is extrapolated linearly,
+    /// which overestimates B when the table ends before saturation (count; 0 = all inside).
+    pub elements_beyond_table: usize,
 }
 
 /// One row of an L(I) table ([`inductance_curve`]).
@@ -162,6 +166,8 @@ pub struct InductancePoint {
     pub l_apparent_h_per_m: f64,
     /// Differential inductance dΨ'/dI in H/m.
     pub l_differential_h_per_m: f64,
+    /// [`NonlinearSolution::elements_beyond_table`] of this point (count).
+    pub elements_beyond_table: usize,
 }
 
 /// An L(I) table of one coil with its iteration counts.
@@ -297,6 +303,22 @@ impl Setup {
     }
 
     /// Internal force N(A) (free entries), the tangent (if asked) and the energy (J/m).
+    /// Triangles with a curve law whose |B| = |∇A| (all vertices `af`, Wb/m) lies above the
+    /// curve's last point.
+    fn elements_beyond_table(&self, mesh: &Mesh, af: &[f64]) -> usize {
+        mesh.triangles
+            .iter()
+            .enumerate()
+            .filter(|(t, tri)| match self.laws[*t] {
+                Law::Curve(c) => {
+                    let g = self.elements[*t].gradient(tri.map(|v| af[v]));
+                    self.curves[c].beyond_table_b(g[0].hypot(g[1]))
+                }
+                Law::Linear(_) => false,
+            })
+            .count()
+    }
+
     fn assemble(
         &self,
         mesh: &Mesh,
@@ -493,6 +515,7 @@ fn solve_with(
         }
     }
     let af = s.full(&a);
+    let elements_beyond_table = s.elements_beyond_table(mesh, &af);
     Ok(NonlinearSolution {
         flux_linkage_wb_per_m: s.loads_full.iter().map(|g| dot(g, &af)).collect(),
         a_wb_per_m: af,
@@ -501,6 +524,7 @@ fn solve_with(
         newton_iterations: iterations,
         cg_iterations: cg,
         relative_residual: rel,
+        elements_beyond_table,
     })
 }
 
@@ -547,6 +571,7 @@ pub fn inductance_curve(
             flux_linkage_wb_per_m: psi,
             l_apparent_h_per_m: if i != 0.0 { psi / i } else { l_diff },
             l_differential_h_per_m: l_diff,
+            elements_beyond_table: sol.elements_beyond_table,
         });
         prev = Some((i, s.free.iter().map(|&v| sol.a_wb_per_m[v]).collect()));
     }
@@ -593,6 +618,46 @@ mod tests {
         assert!((sol.flux_linkage_wb_per_m[0] / (l * i) - 1.0).abs() < 1e-10);
         // Energy ½·L'·I² of the linear field.
         assert!((sol.energy_j_per_m / (0.5 * l * i * i) - 1.0).abs() < 1e-9);
+    }
+
+    /// Review #201 finding 7: elements above the last B-H point are counted. Ideal toroid
+    /// (r1 = 10 mm, r2 = 15 mm, N = 20), Ampère: H(r) = N·I/(2π·r) in the core, independent of
+    /// the material. Straight-line curve (μ_r = 500) with its last point at H = 200 A/m:
+    /// I = 0.5 A gives H ≤ 159 A/m everywhere (no element beyond), I = 3 A gives H ≥ 637 A/m
+    /// everywhere (every core element beyond), I = 0.8 A splits the core at r = 12.7 mm.
+    #[test]
+    fn elements_beyond_the_table_are_counted() {
+        let model = toroid_top_view(0.01, 0.015, 0.005, 0.001, 20.0, 500.0, 1.0).unwrap();
+        let mesh = crate::mesh::mesh_geometry(&model.geometry, &model.mesh_options).unwrap();
+        let lin = MagnetostaticProblem {
+            mesh: &mesh,
+            mu_r: &model.mu_r,
+            coils: &model.coils,
+            dirichlet: &model.dirichlet,
+        };
+        let mu = MU_0 * 500.0;
+        let curve = BhCurve::new(&[[100.0, 100.0 * mu], [200.0, 200.0 * mu]]).unwrap();
+        let bh = [(MaterialId(1), curve)];
+        let p = NonlinearMagnetostaticProblem {
+            linear: lin,
+            bh: &bh,
+        };
+        let core = setup(&p)
+            .unwrap()
+            .laws
+            .iter()
+            .filter(|l| matches!(l, Law::Curve(_)))
+            .count();
+        assert!(core > 0);
+        let o = NewtonOptions::default();
+        let count = |i: f64| solve_nonlinear(&p, &[i], &o).unwrap().elements_beyond_table;
+        assert_eq!(count(0.5), 0);
+        assert_eq!(count(3.0), core);
+        let split = count(0.8);
+        assert!(split > 0 && split < core, "{split} of {core}");
+        let c = inductance_curve(&p, 0, &[0.5, 3.0], &o).unwrap();
+        assert_eq!(c.points[0].elements_beyond_table, 0);
+        assert_eq!(c.points[1].elements_beyond_table, core);
     }
 
     #[test]

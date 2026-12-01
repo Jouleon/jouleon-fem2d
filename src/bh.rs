@@ -14,6 +14,14 @@
 //! below μ0 (B = μ0·(H + M) with M non-decreasing), and straight-line data (a linear material
 //! with μ_r ≥ 1) stays linear.
 //!
+//! This extension is only physical when the table reaches saturation (last secant ≈ μ0). A
+//! table that ends earlier (e.g. at the knee) keeps the knee's secant permeability above it,
+//! while the real curve flattens towards μ0: H(B) is underestimated, i.e. B(H) and the
+//! inductance are overestimated (not conservative). The curve does not guess the missing part
+//! (the saturation magnetisation is not in the data); instead [`BhCurve::beyond_table`] /
+//! [`BhCurve::beyond_table_b`] tell when an operating point lies above the last point, and the
+//! non-linear solver counts such elements (`NonlinearSolution::elements_beyond_table`).
+//!
 //! **ν(B²) form** used by the Newton solvers: ν(B) = H(B)/B (m/H) with ν(0) = dH/dB(0), and
 //! the Newton term 2·dν/d(B²) = (dH/dB − ν)/B². The element tangent (Jacobian of the residual
 //! ∫ν∇A·∇λ_i dA) of a P1 triangle with constant gradient g = ∇A is
@@ -134,6 +142,28 @@ impl BhCurve {
     /// The points as given, `[H in A/m, B in T]`.
     pub fn points(&self) -> &[[f64; 2]] {
         &self.points
+    }
+
+    /// Field strength H of the last table point in A/m.
+    pub fn h_last(&self) -> f64 {
+        self.h[self.h.len() - 1]
+    }
+
+    /// Flux density B of the last table point in T.
+    pub fn b_last(&self) -> f64 {
+        self.b[self.b.len() - 1]
+    }
+
+    /// `true` when |`h`| (A/m) lies above the last table point, where the curve is the linear
+    /// extension of the module docs (not conservative when the table ends before saturation).
+    pub fn beyond_table(&self, h: f64) -> bool {
+        h.abs() > self.h_last()
+    }
+
+    /// `true` when |`b`| (T) lies above the last table point (equivalent to
+    /// [`Self::beyond_table`] at H(b), the curve being strictly increasing).
+    pub fn beyond_table_b(&self, b: f64) -> bool {
+        b.abs() > self.b_last()
     }
 
     /// Segment index k with B_k ≤ b < B_{k+1}, or `None` above the last knot.
@@ -295,6 +325,23 @@ mod tests {
             let dw = (c.energy_density(b + e) - c.energy_density(b - e)) / (2.0 * e);
             assert!((dw / c.h(b) - 1.0).abs() < 1e-6, "{b}");
         }
+    }
+
+    /// Review #201 finding 7: the flag marks exactly the points above the last given point
+    /// (H = 300 A/m, B = 1.4 T here); the curve values there are unchanged.
+    #[test]
+    fn beyond_table_flags_points_above_the_last_knot() {
+        let c = BhCurve::new(&[[100.0, 1.0], [300.0, 1.4]]).unwrap();
+        assert_eq!((c.h_last(), c.b_last()), (300.0, 1.4));
+        for (h, beyond) in [(0.0, false), (299.9, false), (300.0, false), (300.1, true)] {
+            assert_eq!(c.beyond_table(h), beyond, "{h}");
+            assert_eq!(c.beyond_table(-h), beyond, "{h}");
+        }
+        for (b, beyond) in [(0.5, false), (1.4, false), (1.41, true), (-1.5, true)] {
+            assert_eq!(c.beyond_table_b(b), beyond, "{b}");
+        }
+        // Consistent with the inverse: B(H) above the last H is above the last B.
+        assert!(c.beyond_table_b(c.b(301.0)) && !c.beyond_table_b(c.b(299.0)));
     }
 
     #[test]
