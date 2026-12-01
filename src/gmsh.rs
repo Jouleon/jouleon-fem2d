@@ -67,6 +67,12 @@ pub struct GmshBoundary {
 }
 
 impl GmshBoundary {
+    /// The boundary's edges as a thermal boundary selection
+    /// ([`crate::thermal::BoundarySelection::Edges`], F6 on the imported mesh).
+    pub fn thermal_selection(&self) -> crate::thermal::BoundarySelection {
+        crate::thermal::BoundarySelection::Edges(self.edges.clone())
+    }
+
     /// Vertex indices (sorted, unique) of the boundary's edges.
     pub fn vertices(&self) -> Vec<usize> {
         let mut v: Vec<usize> = self.edges.iter().flatten().copied().collect();

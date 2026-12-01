@@ -61,7 +61,8 @@ use crate::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::templates::{circle_segments, refine_uniform_on_circles, MAX_STEINER_POINTS};
 use crate::thermal::{
-    BoundarySelection as ThermalSelection, ThermalBoundary, ThermalCondition, ThermalProblem,
+    BoundarySelection as ThermalSelection, ConductorMaterial, ThermalBoundary, ThermalCondition,
+    ThermalProblem,
 };
 use crate::transient::{TransientProblem, Winding};
 
@@ -130,6 +131,11 @@ pub struct CustomMaterial {
     /// Volumetric heat source q in W/m³ (finite). Default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<f64>,
+    /// Temperature coefficient α of the resistivity at 20 °C in 1/K (finite), for
+    /// σ(T) = σ/(1 + α·(T − 20 °C)) in the electro-thermal solve
+    /// ([`BuiltModel::conductor_materials`]); e.g. 3.93e-3 for copper. Default: the caller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
 }
 
 /// A named shape with an optional material (`None`: void, not meshed).
@@ -639,6 +645,11 @@ impl CustomModel {
                     return bad("q (W/m³)", v, "finite");
                 }
             }
+            if let Some(v) = m.alpha {
+                if !v.is_finite() {
+                    return bad("alpha (1/K)", v, "finite");
+                }
+            }
         }
         Ok(())
     }
@@ -1004,6 +1015,32 @@ impl BuiltModel {
                 Ok((id, v))
             })
             .collect()
+    }
+
+    /// The conducting materials of the electro-thermal solve: every meshed material with
+    /// σ > 0, with σ_20 = its σ (S/m, taken as the value at 20 °C) and its own α (1/K), or
+    /// `default_alpha` (1/K, finite) when the material has none. Material order as in
+    /// [`BuiltModel::material_table`].
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a non-finite `default_alpha`.
+    pub fn conductor_materials(&self, default_alpha: f64) -> Result<Vec<ConductorMaterial>> {
+        if !default_alpha.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "alpha must be finite 1/K, got {default_alpha}"
+            )));
+        }
+        Ok(self
+            .material_table(MaterialProperty::Sigma)?
+            .into_iter()
+            .filter(|&(_, s)| s > 0.0)
+            .map(|(id, sigma_20)| ConductorMaterial {
+                material: id,
+                sigma_20,
+                alpha: self.model.materials[id.0 as usize]
+                    .alpha
+                    .unwrap_or(default_alpha),
+            })
+            .collect())
     }
 
     /// The boundary condition `name`.
@@ -1669,6 +1706,23 @@ mod tests {
             "T(0) = {t0}, {expected}"
         );
         assert_eq!(th.boundary_names, vec!["air".to_string()]);
+    }
+
+    #[test]
+    fn conductor_materials_carry_their_own_alpha() {
+        let mut m = rod(&[("s", BoundaryKind::FixedTemperature { t: 0.0 })]);
+        let b = m.build().unwrap();
+        let c = b.conductor_materials(3.93e-3).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].sigma_20, c[0].alpha), (5.8e7, 3.93e-3));
+        assert!(b.conductor_materials(f64::NAN).is_err());
+        m.materials[0].alpha = Some(4.0e-3);
+        let c = m.build().unwrap().conductor_materials(3.93e-3).unwrap();
+        assert_eq!(c[0].alpha, 4.0e-3);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"alpha\":0.004"));
+        m.materials[0].alpha = Some(f64::INFINITY);
+        assert!(format!("{:?}", m.build().unwrap_err()).contains("alpha"));
     }
 
     #[test]

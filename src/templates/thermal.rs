@@ -7,15 +7,18 @@
 use jouleon_core::{Error, Result};
 
 use super::{annulus, centred, circle_segments, disk, increasing, mesh_options, positive};
-use crate::eddy::{DirichletBoundary, EddyConductor};
+use crate::eddy::{
+    solve_eddy_current_tracked, DirichletBoundary, EddyConductor, EddyCurrentProblem,
+};
 use crate::field_map::FieldMaps;
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::observe::{Observer, Tracker};
 use crate::thermal::{
-    solve_electro_thermal, solve_thermal, solve_thermal_tracked, thermal_field_maps,
-    BoundarySelection, ConductorMaterial, ElectroThermalOptions, ElectroThermalProblem,
-    ElectroThermalSolution, ThermalBoundary, ThermalCondition, ThermalProblem, ThermalSolution,
+    eddy_heat_source, solve_electro_thermal, solve_electro_thermal_observed, solve_thermal,
+    solve_thermal_tracked, thermal_field_maps, BoundarySelection, ConductorMaterial,
+    ElectroThermalOptions, ElectroThermalProblem, ElectroThermalSolution, ThermalBoundary,
+    ThermalCondition, ThermalProblem, ThermalSolution,
 };
 
 /// Material of the heat-producing conductor in every thermal template.
@@ -29,6 +32,23 @@ pub const PLATE: MaterialId = MaterialId(2);
 pub const MAX_THERMAL_REFINEMENT: u32 = 4;
 
 const PLANAR: ModelKind = ModelKind::Planar { length_z: 1.0 };
+
+/// Result of [`ThermalModel::solve_losses_observed`]: the temperature field of the F3 loss and
+/// the loop resistance that produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermalLossSolution {
+    /// Temperature field with the loss density as source.
+    pub thermal: ThermalSolution,
+    /// Loop resistance per unit length R' of the F3 solve at σ, Ω/m (loss = I_rms²·R').
+    pub r_ohm_per_m: f64,
+}
+
+/// The F3 data of a thermal template (see [`ThermalModel::solve_losses_observed`]).
+struct EddySetup {
+    mu_r: Vec<(MaterialId, f64)>,
+    dirichlet: DirichletBoundary,
+    conductors: [EddyConductor; 1],
+}
 
 /// A ready-to-solve heat-conduction model (per unit length).
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +92,131 @@ impl ThermalModel {
             q_triangle: None,
             boundaries: &self.boundaries,
         }
+    }
+
+    /// The F3 problem data of the losses on this model: its own mesh and conductor
+    /// (+z), μ_r = 1 for every material and A = 0 on the whole domain boundary (at f > 0 the
+    /// boundary acts as a closed return around the model).
+    fn eddy_setup(&self) -> EddySetup {
+        EddySetup {
+            mu_r: self.lambda.iter().map(|&(m, _)| (m, 1.0)).collect(),
+            dirichlet: DirichletBoundary::Regions(
+                self.geometry.regions.iter().map(|r| r.id).collect(),
+            ),
+            conductors: [EddyConductor {
+                regions: self.conductor_regions.clone(),
+                positive: true,
+            }],
+        }
+    }
+
+    /// Uniform source on `mesh` (a mesh of [`ThermalModel::mesh`]): as
+    /// [`ThermalModel::solve`] with a progress observer ([`crate::observe`]).
+    ///
+    /// Errors: those of [`solve_thermal`], plus [`Error::Cancelled`].
+    pub fn solve_uniform_observed(
+        &self,
+        mesh: &Mesh,
+        q_conductor: f64,
+        observer: Observer<'_>,
+    ) -> Result<ThermalSolution> {
+        let mut t = Tracker::new(observer, 1);
+        let q = [(CONDUCTOR, q_conductor)];
+        let s = solve_thermal_tracked(&self.problem(mesh, &q), &mut t)?;
+        t.finish()?;
+        Ok(s)
+    }
+
+    /// "Losses on the thermal template": the F3 loss of the RMS current `current_rms` (A,
+    /// finite) at `f_hz` (Hz, finite, ≥ 0; 0 = DC) in the conductor with the constant σ =
+    /// `sigma` (S/m, finite, > 0) heats the model on `mesh` (a mesh of [`ThermalModel::mesh`]).
+    /// The F3 problem uses the model's own mesh, μ_r = 1 and A = 0 on the whole domain
+    /// boundary; the source is [`eddy_heat_source`] (time average ½·|Ĵ|²/σ of the peak phasor
+    /// √2·I_rms). Progress: two observer steps, the F3 solve (step 0) and the F6 solve (step 1).
+    ///
+    /// Errors: those of [`crate::eddy::solve_eddy_current`], [`eddy_heat_source`] and
+    /// [`solve_thermal`], plus [`Error::Cancelled`].
+    pub fn solve_losses_observed(
+        &self,
+        mesh: &Mesh,
+        sigma: f64,
+        f_hz: f64,
+        current_rms: f64,
+        observer: Observer<'_>,
+    ) -> Result<ThermalLossSolution> {
+        let mut t = Tracker::new(observer, 2);
+        let e = self.eddy_setup();
+        let sigma = [(CONDUCTOR, sigma)];
+        let eddy = EddyCurrentProblem {
+            mesh,
+            mu_r: &e.mu_r,
+            sigma: &sigma,
+            conductors: &e.conductors,
+            dirichlet: &e.dirichlet,
+            frequency: f_hz,
+        };
+        t.begin_step(0)?;
+        let es = solve_eddy_current_tracked(&eddy, &mut t)?;
+        let heat = eddy_heat_source(&eddy, &es, current_rms)?;
+        t.begin_step(1)?;
+        let thermal = {
+            solve_thermal_tracked(
+                &ThermalProblem {
+                    mesh,
+                    lambda: &self.lambda,
+                    q: &[],
+                    q_triangle: Some(&heat),
+                    boundaries: &self.boundaries,
+                },
+                &mut t,
+            )?
+        };
+        t.finish()?;
+        Ok(ThermalLossSolution {
+            thermal,
+            r_ohm_per_m: es.r_ohm_per_m,
+        })
+    }
+
+    /// Electro-thermal fixed point on `mesh` (a mesh of [`ThermalModel::mesh`]) at `f_hz` (Hz,
+    /// finite, ≥ 0) for the RMS current `current_rms` (A) with σ(T) =
+    /// `sigma_20`/(1 + `alpha`·(T − 20 °C)) (S/m, 1/K) in the conductor; the F3 problem as in
+    /// [`ThermalModel::solve_losses_observed`]. Progress as
+    /// [`solve_electro_thermal_observed`].
+    ///
+    /// Errors: those of [`solve_electro_thermal_observed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_electro_thermal_observed(
+        &self,
+        mesh: &Mesh,
+        sigma_20: f64,
+        alpha: f64,
+        f_hz: f64,
+        current_rms: f64,
+        options: &ElectroThermalOptions,
+        observer: Observer<'_>,
+    ) -> Result<ElectroThermalSolution> {
+        let e = self.eddy_setup();
+        solve_electro_thermal_observed(
+            &ElectroThermalProblem {
+                mesh,
+                lambda: &self.lambda,
+                q: &[],
+                boundaries: &self.boundaries,
+                mu_r: &e.mu_r,
+                conductor_materials: &[ConductorMaterial {
+                    material: CONDUCTOR,
+                    sigma_20,
+                    alpha,
+                }],
+                conductors: &e.conductors,
+                dirichlet: &e.dirichlet,
+                frequency: f_hz,
+                current_rms,
+            },
+            options,
+            observer,
+        )
     }
 
     /// Temperature field for the uniform heat source density `q_conductor` (W/m³, finite) in
@@ -125,25 +270,21 @@ impl ThermalModel {
         options: &ElectroThermalOptions,
     ) -> Result<ElectroThermalSolution> {
         let mesh = self.mesh(refinements)?;
-        let mu_r: Vec<(MaterialId, f64)> = self.lambda.iter().map(|&(m, _)| (m, 1.0)).collect();
-        let all: Vec<RegionId> = self.geometry.regions.iter().map(|r| r.id).collect();
+        let e = self.eddy_setup();
         solve_electro_thermal(
             &ElectroThermalProblem {
                 mesh: &mesh,
                 lambda: &self.lambda,
                 q: &[],
                 boundaries: &self.boundaries,
-                mu_r: &mu_r,
+                mu_r: &e.mu_r,
                 conductor_materials: &[ConductorMaterial {
                     material: CONDUCTOR,
                     sigma_20,
                     alpha,
                 }],
-                conductors: &[EddyConductor {
-                    regions: self.conductor_regions.clone(),
-                    positive: true,
-                }],
-                dirichlet: &DirichletBoundary::Regions(all),
+                conductors: &e.conductors,
+                dirichlet: &e.dirichlet,
                 frequency: 0.0,
                 current_rms: current,
             },
@@ -337,6 +478,50 @@ mod tests {
         let mut stop = |_: SolveProgress| Control::Stop;
         assert_eq!(
             m.field_map_observed(1e6, 0, None, &mut stop),
+            Err(Error::Cancelled)
+        );
+    }
+
+    #[test]
+    fn losses_on_the_template_match_the_dc_closed_form() {
+        // DC current I = 20 A in the wire (σ = 5.8e7 S/m): uniform J = I/S over the meshed
+        // (polygonal) wire area S, so R' = 1/(σ·S) and the source is the uniform
+        // q = I²/(σ·S²) of the constant-source solve (Joule heating, ½·|Ĵ|²/σ with Î = √2·I).
+        let m = insulated_round_wire(1e-3, 1.5e-3, 400.0, 0.2, 10.0, 25.0, 0.25).unwrap();
+        let mesh = m.mesh(0).unwrap();
+        let s_wire = mesh.region_area(RegionId(0));
+        let (sigma, i) = (5.8e7, 20.0);
+        let mut steps = Vec::new();
+        let mut obs = |p: SolveProgress| {
+            steps.push((p.step, p.steps));
+            Control::Continue
+        };
+        let l = m
+            .solve_losses_observed(&mesh, sigma, 0.0, i, &mut obs)
+            .unwrap();
+        assert!((l.r_ohm_per_m * sigma * s_wire - 1.0).abs() < 1e-9);
+        let q = i * i / (sigma * s_wire * s_wire);
+        let u = m
+            .solve_uniform_observed(&mesh, q, &mut |_| Control::Continue)
+            .unwrap();
+        assert!((l.thermal.t_max_c - u.t_max_c).abs() < 1e-6 * (u.t_max_c - 25.0));
+        assert!((l.thermal.source_w_per_m - i * i / (sigma * s_wire)).abs() < 1e-9);
+        assert!(steps.contains(&(0, 2)) && steps.contains(&(1, 2)));
+        let e = m
+            .solve_electro_thermal_observed(
+                &mesh,
+                sigma,
+                0.0,
+                0.0,
+                i,
+                &ElectroThermalOptions::default(),
+                &mut |_| Control::Continue,
+            )
+            .unwrap();
+        assert!((e.r_ohm_per_m - l.r_ohm_per_m).abs() < 1e-12 * l.r_ohm_per_m);
+        let mut stop = |_: SolveProgress| Control::Stop;
+        assert_eq!(
+            m.solve_losses_observed(&mesh, sigma, 0.0, i, &mut stop),
             Err(Error::Cancelled)
         );
     }

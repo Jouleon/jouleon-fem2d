@@ -122,6 +122,51 @@ fn v41_square_has_exact_areas_and_tags() {
 }
 
 #[test]
+fn physical_curve_carries_a_thermal_boundary() {
+    // "bottom" (y = 0) at 20 °C through its 1D physical group, the top edge y = 1 at 30 °C by
+    // segment, adiabatic sides: T = 20 + 10·y exactly (linear, P1-exact), and the heat flow
+    // λ·ΔT/H·width = 2·10 = 20 W/m enters at the top and leaves at the bottom.
+    use jouleon_fem2d::thermal::{
+        solve_thermal, BoundarySelection, ThermalBoundary, ThermalCondition, ThermalProblem,
+    };
+    use jouleon_fem2d::Point2;
+    let m = parse_msh(SQUARE_V41, 1.0).unwrap();
+    let mut lambda: Vec<_> = m
+        .mesh
+        .triangle_materials
+        .iter()
+        .map(|&id| (id, 2.0))
+        .collect();
+    lambda.sort_by_key(|x| x.0 .0);
+    lambda.dedup();
+    let bcs = [
+        ThermalBoundary {
+            selection: m.boundary("bottom").unwrap().thermal_selection(),
+            condition: ThermalCondition::FixedTemperature { t_c: 20.0 },
+        },
+        ThermalBoundary {
+            selection: BoundarySelection::Segment {
+                from: Point2::new(0.0, 1.0),
+                to: Point2::new(1.0, 1.0),
+            },
+            condition: ThermalCondition::FixedTemperature { t_c: 30.0 },
+        },
+    ];
+    let s = solve_thermal(&ThermalProblem {
+        mesh: &m.mesh,
+        lambda: &lambda,
+        q: &[],
+        q_triangle: None,
+        boundaries: &bcs,
+    })
+    .unwrap();
+    for (p, t) in m.mesh.vertices.iter().zip(&s.t_c) {
+        assert!((t - (20.0 + 10.0 * p.y)).abs() < 1e-9);
+    }
+    assert!((s.boundary_heat_w_per_m[0] - 20.0).abs() < 1e-9);
+}
+
+#[test]
 fn v22_square_in_mm_has_exact_areas_and_tags() {
     let m = parse_msh(SQUARE_V22, 1e-3).unwrap();
     assert_eq!(m.version, GmshVersion::V2_2);
