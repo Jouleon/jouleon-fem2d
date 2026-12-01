@@ -59,6 +59,9 @@ pub enum FieldQuantity {
     ElectricField,
     /// Electric potential φ in V (electrostatics, current flow).
     Potential,
+    /// Temperature T in °C (heat conduction F6, [`crate::thermal`]); a nodal quantity whose
+    /// contours are isotherms.
+    Temperature,
 }
 
 impl FieldQuantity {
@@ -71,6 +74,7 @@ impl FieldQuantity {
             Self::VectorPotential => "Wb/m",
             Self::ElectricField => "V/m",
             Self::Potential => "V",
+            Self::Temperature => "°C",
         }
     }
 
@@ -83,6 +87,7 @@ impl FieldQuantity {
             Self::VectorPotential => "A_z",
             Self::ElectricField => "|E|",
             Self::Potential => "phi",
+            Self::Temperature => "T",
         }
     }
 }
@@ -346,10 +351,11 @@ impl NodalField {
     ) -> Result<Self> {
         if !matches!(
             quantity,
-            FieldQuantity::VectorPotential | FieldQuantity::Potential
+            FieldQuantity::VectorPotential | FieldQuantity::Potential | FieldQuantity::Temperature
         ) {
             return Err(Error::InvalidParameter(format!(
-                "nodal fields are potentials (VectorPotential or Potential), got {quantity:?}"
+                "nodal fields are potentials (VectorPotential, Potential or Temperature), got \
+                 {quantity:?}"
             )));
         }
         if mesh.triangles.is_empty() || u32::try_from(mesh.vertices.len()).is_err() {

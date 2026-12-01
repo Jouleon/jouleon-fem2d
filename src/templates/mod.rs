@@ -26,6 +26,7 @@ pub mod current_flow;
 pub mod eddy;
 pub mod inductance;
 pub mod microstrip;
+pub mod thermal;
 pub mod transient;
 
 pub use axisymmetric::{coaxial_coils, AxisymmetricInductanceModel, CoaxialCoil};
@@ -37,6 +38,7 @@ pub use eddy::{
 };
 pub use inductance::{coax_inductance, toroid_top_view, InductanceModel, InductanceResult};
 pub use microstrip::{microstrip, MicrostripGauss, MicrostripModel, MicrostripResult};
+pub use thermal::{busbar_on_plate, insulated_round_wire, BusbarOnPlate, ThermalModel};
 pub use transient::{solid_round_wire, stranded_coax_loop, TransientModel};
 
 /// Segments of a full circle at fineness 1.

@@ -34,6 +34,9 @@
 //!   and F4 problems (V12-FEM-03).
 //! - [`gmsh`]: import of Gmsh `.msh` ASCII files (v4.1 and v2.2, file text only) into a
 //!   [`Mesh`] with physical groups as regions (V12-FEM-03).
+//! - [`thermal`]: F6 planar steady-state heat conduction (fixed temperature, convection,
+//!   adiabatic), heat flow per boundary, F3 → F6 coupling and the electro-thermal σ(T) fixed
+//!   point (V12-FEM-01).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
@@ -56,6 +59,7 @@ pub mod observe;
 pub mod poisson;
 pub mod sparse;
 pub mod templates;
+pub mod thermal;
 pub mod transient;
 pub mod verification;
 
