@@ -1559,6 +1559,7 @@ impl BuiltModel {
                 solid: Vec::new(),
                 stranded: Vec::new(),
                 r_dc: *r_dc,
+                r_lead: 0.0,
             };
             for c in &self.model.conductors {
                 if c.coil.as_deref().unwrap_or(&c.name) != coil {

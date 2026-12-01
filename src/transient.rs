@@ -87,6 +87,11 @@ pub struct Winding {
     /// DC resistance R_s of the stranded parts and leads in Ω (finite, ≥ 0), for the whole
     /// model depth l_z; the resistance of solid conductors comes from the field.
     pub r_dc: f64,
+    /// Part of `r_dc` that lies outside the modelled winding (leads, terminations), Ω (finite,
+    /// 0 ≤ r_lead ≤ r_dc). It counts in the port voltage and in the ohmic loss
+    /// [`TransientFieldResult::p_ohm_w`], but not as heat in the stranded area
+    /// ([`TransientFieldResult::loss_density_w_per_m3`] uses r_dc − r_lead).
+    pub r_lead: f64,
 }
 
 /// Transient magnetodynamic problem on a planar mesh.
@@ -128,8 +133,8 @@ pub struct TransientFieldResult {
     pub w_num_j: Vec<f64>,
     /// Time-averaged loss density per mesh triangle in W/m³ over the steps with
     /// t_k > `average_from` (input of a thermal model, F6): solid and floating conductors
-    /// σ·|J/σ|² averaged over the triangle, stranded parts R_s·i²/(l_z·S_w) uniform over the
-    /// stranded area S_w of the winding; 0 elsewhere. All zeros before the first such step.
+    /// σ·|J/σ|² averaged over the triangle, stranded parts (R_s − R_lead)·i²/(l_z·S_w) uniform
+    /// over the stranded area S_w of the winding; 0 elsewhere. All zeros before the first such step.
     pub loss_density_w_per_m3: Vec<f64>,
     /// Vector potential A per mesh vertex at the last time point, Wb/m.
     pub a_wb_per_m: Vec<f64>,
@@ -170,6 +175,8 @@ struct Assembly {
     /// E[k][w]: current of conductor k per A of winding w (±1 or 0).
     e: Vec<Vec<f64>>,
     r_dc: Vec<f64>,
+    /// Winding part r_dc − r_lead per winding, Ω (heat in the stranded area).
+    r_winding: Vec<f64>,
     length_z: f64,
     nv: usize,
 }
@@ -270,6 +277,12 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
         if wd.solid.is_empty() && wd.stranded.is_empty() {
             return Err(Error::InvalidParameter(format!(
                 "winding {w} has no solid conductor and no stranded part"
+            )));
+        }
+        if !(wd.r_lead >= 0.0 && wd.r_lead <= wd.r_dc) {
+            return Err(Error::InvalidParameter(format!(
+                "winding {w}: r_lead must be finite and 0 <= r_lead <= r_dc Ω, got {} Ω",
+                wd.r_lead
             )));
         }
         if !(wd.r_dc >= 0.0 && wd.r_dc.is_finite()) {
@@ -436,6 +449,7 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
         d,
         e,
         r_dc: p.windings.iter().map(|w| w.r_dc).collect(),
+        r_winding: p.windings.iter().map(|w| w.r_dc - w.r_lead).collect(),
         length_z: p.length_z,
         nv,
     })
@@ -863,7 +877,7 @@ impl<'a> FieldCircuitDevice<'a> {
         let stranded_p: Vec<f64> = (0..nw)
             .map(|w| {
                 if asm.stranded_area[w] > 0.0 {
-                    asm.r_dc[w] * i[w] * i[w] / (lz * asm.stranded_area[w])
+                    asm.r_winding[w] * i[w] * i[w] / (lz * asm.stranded_area[w])
                 } else {
                     0.0
                 }
@@ -1087,6 +1101,7 @@ mod tests {
                 }],
                 stranded: vec![],
                 r_dc: 0.0,
+                r_lead: 0.0,
             },
             Winding {
                 solid: vec![],
@@ -1096,6 +1111,7 @@ mod tests {
                     positive: false,
                 }],
                 r_dc: 0.1,
+                r_lead: 0.0,
             },
         ];
         let d = top();
@@ -1156,6 +1172,7 @@ mod tests {
             }],
             stranded: vec![],
             r_dc: 0.0,
+            r_lead: 0.0,
         }];
         let d = top();
         let p = TransientProblem {
@@ -1177,6 +1194,7 @@ mod tests {
             }],
             stranded: vec![],
             r_dc: 0.0,
+            r_lead: 0.0,
         }];
         assert!(FieldCircuitDevice::new(
             &TransientProblem {
@@ -1197,6 +1215,7 @@ mod tests {
                 positive: true,
             }],
             r_dc: 0.0,
+            r_lead: 0.0,
         }];
         assert!(FieldCircuitDevice::new(
             &TransientProblem {

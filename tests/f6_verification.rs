@@ -397,10 +397,16 @@ fn dc_sigma_of_t_fixed_point_matches_closed_form() {
     let i_hot = 80.0;
     assert!(alpha * i_hot * i_hot * r20 * rth > 1.0);
     let r = model.solve_electro_thermal_dc(i_hot, sigma20, alpha, 0, &opts);
+    // Field-specific runaway error that names the conductor (V20-FEM-02), not "device 0".
+    let msg = match r {
+        Err(Error::InvalidParameter(m)) => m,
+        other => panic!("expected a runaway error, got {other:?}"),
+    };
     assert!(
-        matches!(r, Err(Error::ThermalRunaway { device: 0, .. })),
-        "{r:?}"
+        msg.contains("thermal runaway") && msg.contains("conductor material 0"),
+        "{msg}"
     );
+    assert!(!msg.contains("device"), "{msg}");
 }
 
 /// J_n(z) for complex z by the power series Σ (−1)^k (z/2)^(2k+n)/(k!·(k+n)!)

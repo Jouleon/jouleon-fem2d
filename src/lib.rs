@@ -36,7 +36,10 @@
 //!   [`Mesh`] with physical groups as regions (V12-FEM-03).
 //! - [`thermal`]: F6 planar steady-state heat conduction (fixed temperature, convection,
 //!   adiabatic), heat flow per boundary, F3 → F6 coupling and the electro-thermal σ(T) fixed
-//!   point (V12-FEM-01).
+//!   point (V12-FEM-01); axisymmetric F6, σ(T) per conductor region, heat-flux density,
+//!   edge-list boundaries (V20-FEM-02).
+//! - [`thermal_transient`]: transient F6 (backward Euler / Crank–Nicolson, planar and
+//!   axisymmetric) and F5 → F6 with window-averaged losses (V20-FEM-02).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
@@ -60,6 +63,7 @@ pub mod poisson;
 pub mod sparse;
 pub mod templates;
 pub mod thermal;
+pub mod thermal_transient;
 pub mod transient;
 pub mod verification;
 
