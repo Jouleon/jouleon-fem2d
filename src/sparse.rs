@@ -728,7 +728,7 @@ impl ComplexPrecond {
     }
 }
 
-fn cocg_tracked(
+pub(crate) fn cocg_tracked(
     a: &ComplexCsrMatrix,
     b_re: &[f64],
     b_im: &[f64],

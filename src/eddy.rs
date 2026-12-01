@@ -48,7 +48,7 @@ use crate::field_map::{FieldMap, FieldQuantity, NodalField};
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Observer, Tracker};
-use crate::sparse::{solve_cocg_tracked, CgOptions, ComplexCsrMatrix};
+use crate::sparse::{cocg_tracked, CgOptions, ComplexCsrMatrix, ComplexPrecond, Preconditioner};
 
 /// A solid conductor (one series part of the loop): a set of regions with one applied
 /// field u (V/m), carrying the loop current in +z (`positive`) or −z.
@@ -187,8 +187,27 @@ pub fn solve_eddy_current_observed(
     Ok(s)
 }
 
+/// [`solve_eddy_current`] with the COCG preconditioner `preconditioner` (the default is
+/// [`Preconditioner::Ic0`]); it changes [`EddyCurrentSolution::iterations`], not the result.
+///
+/// Errors: those of [`solve_eddy_current`].
+pub fn solve_eddy_current_with(
+    problem: &EddyCurrentProblem<'_>,
+    preconditioner: Preconditioner,
+) -> Result<EddyCurrentSolution> {
+    unobserved(1, |t| solve_tracked_with(problem, preconditioner, t))
+}
+
 pub(crate) fn solve_eddy_current_tracked(
     problem: &EddyCurrentProblem<'_>,
+    tracker: &mut Tracker<'_>,
+) -> Result<EddyCurrentSolution> {
+    solve_tracked_with(problem, Preconditioner::Ic0, tracker)
+}
+
+fn solve_tracked_with(
+    problem: &EddyCurrentProblem<'_>,
+    preconditioner: Preconditioner,
     tracker: &mut Tracker<'_>,
 ) -> Result<EddyCurrentSolution> {
     let mesh = problem.mesh;
@@ -351,13 +370,14 @@ pub(crate) fn solve_eddy_current_tracked(
         max_iter: None,
     };
     let zeros = vec![0.0; nf];
+    let pre = ComplexPrecond::new(&a_mat, preconditioner)?;
     let mut x: Vec<Vec<Complex64>> = Vec::with_capacity(nc);
     let mut iterations = 0;
     for (k, load) in loads.iter().enumerate() {
         let b: Vec<f64> = free.iter().map(|&v| load[v]).collect();
         let s = tracker.part(k, nc, |t| {
             t.report(0.0, 0)?;
-            solve_cocg_tracked(&a_mat, &b, &zeros, &options, t)
+            cocg_tracked(&a_mat, &b, &zeros, &options, &pre, t)
         })?;
         iterations += s.iterations;
         let mut full = vec![Complex64::new(0.0, 0.0); nv];
