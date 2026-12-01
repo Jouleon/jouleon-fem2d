@@ -11,12 +11,17 @@
 
 use std::f64::consts::PI;
 
+use jouleon_core::circuit::{
+    Circuit, CoupledDevice, InitialCondition, IntegrationMethod, NodeId, TransientOptions, Waveform,
+};
 use jouleon_fem2d::bh::BhCurve;
 use jouleon_fem2d::constants::MU_0;
+use jouleon_fem2d::eddy::DirichletBoundary;
 use jouleon_fem2d::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
 use jouleon_fem2d::nonlinear::{
     inductance_curve, solve_nonlinear, NewtonOptions, NonlinearMagnetostaticProblem,
 };
+use jouleon_fem2d::transient::{FieldCircuitDevice, TransientProblem, Winding};
 use jouleon_fem2d::{
     mesh_geometry, Geometry, MaterialId, Mesh, MeshOptions, ModelKind, Point2, Polygon, Region,
     RegionId,
@@ -243,4 +248,116 @@ fn gapped_ring_flux_matches_magnetic_circuit() {
     let dpsi = (fd.points[1].flux_linkage_wb_per_m - fd.points[0].flux_linkage_wb_per_m) / 0.02;
     let l6 = table.points[3].l_differential_h_per_m;
     assert!((l6 / dpsi - 1.0).abs() < 1e-3, "{l6} vs {dpsi}");
+}
+
+/// Issue #194 acceptance 3: a voltage step V on the saturating gapped ring (stranded winding,
+/// no resistance, no eddy currents) through the F5 field-circuit device with the coupled
+/// Newton loop. Checks:
+/// - Faraday with backward Euler and R = 0: ψ(t_k) = V·t_k exactly, and the F2 flux linkage
+///   at the F5 current, l_z·Ψ'_F2(i_k), must equal it (independent closed form V·t and an
+///   independent code path, the static Newton solve);
+/// - in the saturated part the current slope (i_k − i_(k−1))/h equals V/L_diff(i) of the F2
+///   L(I) table (at the midpoint current) within 3 %.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "V20-FEM-01 (#194): about 10 min in a debug build (132 Newton time steps, ~420 \
+              linearisations on ~10 000 triangles); run with `cargo test --release -p jouleon-fem2d \
+              --test saturation_verification`"
+)]
+fn saturating_inductor_step_follows_differential_inductance() {
+    let ring = ring(2e-7);
+    let mu_r = [(MaterialId(0), 1.0)];
+    let bh = [(MaterialId(1), curve())];
+    let l_z = 0.01;
+    let v = 1.0;
+    let windings = vec![Winding {
+        solid: vec![],
+        stranded: coils(ring.turns).remove(0).parts,
+        r_dc: 0.0,
+    }];
+    let dirichlet = DirichletBoundary::Regions(vec![RegionId(3)]);
+    let problem = TransientProblem {
+        mesh: &ring.mesh,
+        mu_r: &mu_r,
+        sigma: &[],
+        windings: &windings,
+        dirichlet: &dirichlet,
+        length_z: l_z,
+    };
+    let mut circuit = Circuit::new();
+    let n1 = circuit.add_node("in");
+    circuit.voltage_source("V1", n1, NodeId::GROUND, Waveform::Dc { value: v });
+    let h = 2.5e-6;
+    let opts = TransientOptions {
+        t_stop: 132.0 * h,
+        h,
+        // The circuit has no reactive element; the device integrates with backward Euler.
+        method: IntegrationMethod::Trapezoidal,
+        initial: InitialCondition::Elements,
+    };
+    let mut dev = FieldCircuitDevice::new_nonlinear(&problem, &bh, 0.0).unwrap();
+    assert!(dev.is_nonlinear());
+    let res = {
+        let mut devs = [CoupledDevice {
+            name: "ring".into(),
+            ports: vec![(n1, NodeId::GROUND)],
+            device: &mut dev,
+        }];
+        circuit.transient_coupled(&opts, &mut devs).unwrap()
+    };
+    let i = &res.port_currents[0][0];
+    let steps = i.len() - 1;
+    let rec = dev.result();
+    assert!(rec.newton_iterations > steps);
+    assert!(res.newton_iterations >= 2 * steps);
+    assert!(rec.cg_iterations > 0);
+    // Deep saturation is reached (the knee is at about 3 A, module data of the ring test).
+    assert!(*i.last().unwrap() > 30.0, "{}", i.last().unwrap());
+
+    let f2 = NonlinearMagnetostaticProblem {
+        linear: MagnetostaticProblem {
+            mesh: &ring.mesh,
+            mu_r: &mu_r,
+            coils: &coils(ring.turns),
+            dirichlet: &[RegionId(3)],
+        },
+        bh: &bh,
+    };
+    let opts_n = NewtonOptions::default();
+    let sample: Vec<usize> = (1..=steps).step_by(7).collect();
+    let at: Vec<f64> = sample.iter().map(|&k| i[k]).collect();
+    let psi = inductance_curve(&f2, 0, &at, &opts_n).unwrap();
+    for (n, &k) in sample.iter().enumerate() {
+        let vt = v * k as f64 * h;
+        let psi_f2 = l_z * psi.points[n].flux_linkage_wb_per_m;
+        assert!(
+            (psi_f2 / vt - 1.0).abs() < 1e-6,
+            "step {k}: l_z·Ψ'(i) = {psi_f2} Wb vs V·t = {vt} Wb"
+        );
+    }
+    let l0 = psi.points[0].l_differential_h_per_m;
+    let saturated: Vec<usize> = (2..=steps)
+        .filter(|&k| {
+            let mid = 0.5 * (i[k] + i[k - 1]);
+            psi.l_differential_at(mid).unwrap() < 0.3 * l0
+        })
+        .step_by(5)
+        .collect();
+    assert!(saturated.len() >= 5, "{saturated:?}");
+    let mids: Vec<f64> = saturated.iter().map(|&k| 0.5 * (i[k] + i[k - 1])).collect();
+    let table = inductance_curve(&f2, 0, &mids, &opts_n).unwrap();
+    let mut slopes = Vec::new();
+    for (n, &k) in saturated.iter().enumerate() {
+        let slope = (i[k] - i[k - 1]) / h;
+        let expected = v / (l_z * table.points[n].l_differential_h_per_m);
+        assert!(
+            (slope / expected - 1.0).abs() < 0.03,
+            "step {k}, i = {} A: di/dt = {slope} A/s, V/L_diff = {expected} A/s",
+            mids[n]
+        );
+        slopes.push(slope);
+    }
+    // In saturation the current rises faster and faster.
+    assert!(slopes.windows(2).all(|w| w[1] > w[0]), "{slopes:?}");
 }
