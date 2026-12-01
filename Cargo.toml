@@ -13,7 +13,12 @@ spade = { version = "2.15", default-features = false }
 # Complex phasors (F3 time harmonic). MIT OR Apache-2.0, pure Rust, only depends on
 # num-traits (already in the lock file); builds for mobile and wasm32.
 num-complex = { version = "0.4", default-features = false, features = ["std"] }
+# Serializable free-geometry model description (custom::CustomModel, V12-FEM-03).
+# MIT OR Apache-2.0, pure Rust, already a workspace dependency (jouleon-core uses it).
+serde = { workspace = true }
 
 [dev-dependencies]
 # Randomized polygon tests. MIT OR Apache-2.0, same configuration as in jouleon-core.
 proptest = { version = "1.8", default-features = false, features = ["std"] }
+# JSON round trip of custom::CustomModel in tests. MIT OR Apache-2.0, workspace dependency.
+serde_json = { workspace = true }

@@ -27,6 +27,9 @@
 //! - [`field_map`]: per-triangle field maps for display (|J|, loss density, |B|, A_z, |E|, φ),
 //!   nodal potentials with iso-lines (flux lines of A_z) and decimation that always meets the
 //!   display cap (un-refinement, then edge collapse; P5-FEM-09, BETA-FEM-01).
+//! - [`custom`]: free geometry input, a serializable (JSON) model of named shapes, materials,
+//!   boundary conditions, conductors and electrodes, built into geometry, mesh and the F2, F3
+//!   and F4 problems (V12-FEM-03).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
@@ -35,6 +38,7 @@
 pub mod axisymmetric;
 pub mod constants;
 pub mod current_flow;
+pub mod custom;
 pub(crate) mod decimate;
 pub mod eddy;
 pub mod electrostatics;
