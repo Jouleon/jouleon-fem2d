@@ -586,7 +586,9 @@ mod tests {
             assert!((x - y).abs() <= 1e-10 * scale, "{x} vs {y}");
         }
         assert_eq!(sol.newton_iterations, 1);
-        let l = inductance_matrix(&lin).unwrap().l[0][0];
+        let lm = inductance_matrix(&lin).unwrap();
+        assert!(lm.cg_iterations > 0);
+        let l = lm.l[0][0];
         assert!((sol.l_differential_h_per_m[0][0] / l - 1.0).abs() < 1e-10);
         assert!((sol.flux_linkage_wb_per_m[0] / (l * i) - 1.0).abs() < 1e-10);
         // Energy ½·L'·I² of the linear field.

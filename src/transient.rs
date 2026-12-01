@@ -1,4 +1,5 @@
-//! Transient magnetodynamics (formulation F5, planar, linear materials, backward Euler) with
+//! Transient magnetodynamics (formulation F5, planar, linear materials or B-H curves, backward
+//! Euler) with
 //! solid conductors, stranded windings and floating conductors, as a field-circuit device of
 //! the `jouleon-core` MNA solver ([`jouleon_core::circuit::CompanionDevice`], V12-FEM-02).
 //!
@@ -31,7 +32,8 @@
 //!
 //! **Schur complement** (as F3, [`crate::eddy`]). S = K + M_σ/h is symmetric positive
 //! definite. Per step size the conductor solves X_k = S⁻¹c_k and Y_w = S⁻¹d_w are computed
-//! with the Jacobi-PCG solver ([`crate::sparse`]); per step one more solve gives the history
+//! with the PCG solver ([`crate::sparse`], IC(0) factorised once per step size); per step one
+//! more solve gives the history
 //! A_h = S⁻¹·M_σ·A_old/h. Then A = A_h + Σ X_k·u_k + Σ Y_w·i_w, and the constraints become
 //! the small dense system Q·u = E·i + (C·Y/h)·i + Cᵀ(A_h − A_old)/h with
 //! Q_kj = G_k·δ_kj − c_kᵀX_j/h, so u is affine in the port currents.
@@ -50,6 +52,16 @@
 //! W = ½·l_z·AᵀKA the magnetic energy (J), P = l_z·∫σ·|u − (A − A_old)/h|² dA + Σ R_s·i² the
 //! ohmic loss (W, in BE the loss of the whole step) and D = ½·l_z·ΔAᵀKΔA ≥ 0 the numerical
 //! dissipation of backward Euler (J, O(h) per unit time).
+//!
+//! **B-H curves** ([`FieldCircuitDevice::new_nonlinear`], V20-FEM-01): every step is solved by
+//! Newton–Raphson together with the circuit ([`CompanionDevice::linearize`] and the Newton loop
+//! of [`jouleon_core::circuit::Circuit::transient_coupled`]). At the iterate A* the B-H
+//! triangles contribute their tangent J_nl(A*) ([`crate::bh`]) to S_T = K_lin + J_nl + M_σ/h,
+//! and the history right-hand side gains J_nl(A*)·A* − N_nl(A*) (N_nl: their internal force
+//! ∫ν(|B|)∇A·∇λ dA); the Schur complement above with S_T gives the tangent companion
+//! (R_eq, v_hist), and the next iterate is A(i) for the new port currents. R_eq then changes
+//! from iteration to iteration, so the circuit is refactorised per Newton solve. The energy
+//! balance above is exact only for linear materials.
 //!
 //! **Start.** The field starts de-energised (A = 0, i = 0 at t = 0).
 //!

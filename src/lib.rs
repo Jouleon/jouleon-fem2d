@@ -8,7 +8,8 @@
 //! - [`mesh`]: constrained Delaunay triangulation with quality refinement (minimum angle,
 //!   maximum area), region tagging, uniform (red) refinement (P5-FEM-00, P5-FEM-01).
 //! - [`fe`]: P1 triangle (shape-function gradients, element stiffness), degree-4 quadrature.
-//! - [`sparse`]: CSR matrix and Jacobi-preconditioned conjugate gradients.
+//! - [`sparse`]: CSR matrix, conjugate gradients and COCG with the IC(0) (default) or Jacobi
+//!   preconditioner (V20-FEM-01).
 //! - [`poisson`]: assembly and Dirichlet solve of −∇·(k∇u) = f, L2/H1 error norms.
 //! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01), observed order
 //!   and Richardson extrapolation of refinement studies (P5-AI-05).

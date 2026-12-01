@@ -1,4 +1,5 @@
-//! Magnetostatics (formulation F2, planar, linear materials) with current-driven conductors,
+//! Magnetostatics (formulation F2, planar, linear materials; B-H curves in
+//! [`crate::nonlinear`]) with current-driven conductors,
 //! inductance matrix and DC resistance.
 //!
 //! Field equation for the z-component of the magnetic vector potential A (Wb/m = T·m):
@@ -38,7 +39,7 @@ use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Tracker};
-use crate::poisson::{assemble_stiffness, solve_dirichlet, solve_dirichlet_tracked};
+use crate::poisson::{assemble_stiffness, solve_dirichlet_counted, solve_dirichlet_tracked};
 use crate::sparse::CgOptions;
 
 /// One series part of a coil: a conductor area with a number of turns and a direction.
@@ -90,6 +91,8 @@ pub struct InductanceMatrix {
     pub vertices: usize,
     /// Number of mesh triangles.
     pub triangles: usize,
+    /// PCG iterations of all coil solves (count; diagnostic).
+    pub cg_iterations: usize,
 }
 
 pub(crate) fn material_value(
@@ -165,8 +168,12 @@ pub fn inductance_matrix(problem: &MagnetostaticProblem<'_>) -> Result<Inductanc
     let mut l = vec![vec![0.0; nc]; nc];
     let mut energy = Vec::with_capacity(nc);
     let options = CgOptions::default();
+    let mut cg_iterations = 0;
     for j in 0..nc {
-        let a = solve_dirichlet(&k, &loads[j], &fixed, &zeros, &options)?;
+        let (a, it) = unobserved(1, |t| {
+            solve_dirichlet_counted(&k, &loads[j], &fixed, &zeros, &options, t)
+        })?;
+        cg_iterations += it;
         for i in 0..nc {
             l[i][j] = dot(&loads[i], &a);
         }
@@ -179,6 +186,7 @@ pub fn inductance_matrix(problem: &MagnetostaticProblem<'_>) -> Result<Inductanc
         part_areas_m2: part_areas,
         vertices: mesh.vertices.len(),
         triangles: mesh.triangles.len(),
+        cg_iterations,
     })
 }
 

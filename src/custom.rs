@@ -36,6 +36,14 @@
 //! conductivity λ has no default: [`MaterialProperty::Lambda`] is an error for a meshed
 //! material without it.
 //!
+//! **Non-linear magnetic materials** (V20-FEM-01): an optional `bh_curve`, a list of points
+//! `[H in A/m, B in T]` (both strictly increasing, see [`BhCurve`]), e.g.
+//! `"bh_curve": [[0, 0], [100, 1.0], [1000, 1.5]]`. Models without it read and write as
+//! before (layout version unchanged). The curve is used by the non-linear F2
+//! ([`BuiltModel::nonlinear_magnetostatic_problem`]) and F5
+//! ([`CustomTransient::bh`] with [`crate::transient::FieldCircuitDevice::new_nonlinear`]);
+//! the linear formulations (F2, F3) use μ_r.
+//!
 //! **Mesh.** Circles are regular polygons with [`MeshSettings::fineness`] × 256 segments
 //! (at least 32) unless a shape gives `segments`; the maximum element edge length is
 //! `max_element_size` or, by default, min(diameter/20, t_min/8)/fineness with the thickness
@@ -52,6 +60,7 @@ use jouleon_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::axisymmetric::AxisymmetricProblem;
+use crate::bh::BhCurve;
 use crate::eddy::{DirichletBoundary, EddyConductor, EddyCurrentProblem};
 use crate::electrostatics::ElectrostaticProblem;
 use crate::geometry::{
@@ -59,6 +68,7 @@ use crate::geometry::{
 };
 use crate::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
+use crate::nonlinear::NonlinearMagnetostaticProblem;
 use crate::templates::{circle_segments, refine_uniform_on_circles, MAX_STEINER_POINTS};
 use crate::thermal::{
     BoundarySelection as ThermalSelection, ThermalBoundary, ThermalCondition, ThermalProblem,
@@ -130,6 +140,10 @@ pub struct CustomMaterial {
     /// Volumetric heat source q in W/m³ (finite). Default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<f64>,
+    /// B-H curve of a non-linear magnetic material, JSON `[[H in A/m, B in T], …]`
+    /// (module docs). Default: none (linear with μ_r).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bh_curve: Option<BhCurve>,
 }
 
 /// A named shape with an optional material (`None`: void, not meshed).
@@ -388,6 +402,7 @@ pub struct BuiltModel {
     ground: Vec<RegionId>,
     voltages: Vec<f64>,
     mu_r: Vec<(MaterialId, f64)>,
+    bh: Vec<(MaterialId, BhCurve)>,
     sigma: Vec<(MaterialId, f64)>,
     eps_r: Vec<(MaterialId, f64)>,
     dirichlet_regions: std::result::Result<Vec<RegionId>, Error>,
@@ -579,12 +594,21 @@ impl CustomModel {
             ground: Vec::new(),
             voltages: Vec::new(),
             mu_r: Vec::new(),
+            bh: Vec::new(),
             sigma: Vec::new(),
             eps_r: Vec::new(),
             dirichlet_regions: Ok(Vec::new()),
             dirichlet_boundary: Ok(DirichletBoundary::Regions(Vec::new())),
         };
         built.mu_r = built.material_table(MaterialProperty::MuR)?;
+        built.bh = built
+            .mu_r
+            .iter()
+            .filter_map(|&(id, _)| {
+                let m = &built.model.materials[id.0 as usize];
+                m.bh_curve.clone().map(|c| (id, c))
+            })
+            .collect();
         built.sigma = built.material_table(MaterialProperty::Sigma)?;
         built.eps_r = built.material_table(MaterialProperty::EpsR)?;
         built.prepare_boundaries()?;
@@ -1346,6 +1370,24 @@ impl BuiltModel {
         })
     }
 
+    /// B-H curves (material id, curve) of the meshed materials that have one, in material
+    /// order.
+    pub fn bh_curves(&self) -> &[(MaterialId, BhCurve)] {
+        &self.bh
+    }
+
+    /// The non-linear F2 problem ([`crate::nonlinear`]): [`BuiltModel::magnetostatic_problem`]
+    /// with the B-H curves of the materials (a model without curves gives the linear
+    /// solution).
+    ///
+    /// Errors: those of [`BuiltModel::magnetostatic_problem`].
+    pub fn nonlinear_magnetostatic_problem(&self) -> Result<NonlinearMagnetostaticProblem<'_>> {
+        Ok(NonlinearMagnetostaticProblem {
+            linear: self.magnetostatic_problem()?,
+            bh: &self.bh,
+        })
+    }
+
     /// The axisymmetric F2 problem (all coils; the axis is A_φ = 0 in addition).
     ///
     /// Errors ([`Error::InvalidParameter`]): planar model, no conductor, the errors of
@@ -1455,6 +1497,9 @@ pub struct CustomTransient {
     pub dirichlet: DirichletBoundary,
     /// Model depth l_z in m.
     pub length_z: f64,
+    /// B-H curves of the meshed materials (empty: linear); pass them to
+    /// [`crate::transient::FieldCircuitDevice::new_nonlinear`].
+    pub bh: Vec<(MaterialId, BhCurve)>,
 }
 
 impl CustomTransient {
@@ -1586,6 +1631,7 @@ impl BuiltModel {
             windings: out,
             dirichlet: self.dirichlet_boundary()?.clone(),
             length_z,
+            bh: self.bh.clone(),
         })
     }
 }
@@ -1734,6 +1780,56 @@ mod tests {
             "mesh": { "max_element_size": 2.5e-4 }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn bh_curve_is_optional_and_drives_the_nonlinear_solvers() {
+        // Old JSON (no bh_curve) round-trips without the key.
+        let plain = coax("stranded");
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("bh_curve"));
+        // The gap material gets the straight line B = μ0·H (a linear curve with μ_r = 1): the
+        // non-linear F2 and F5 must give the closed-form coax values of the stranded loop
+        // (L' of the stranded_coax_loop docs, N = 10, l_z = 0.5 m).
+        let mut m = plain.clone();
+        m.materials[1].bh_curve =
+            Some(serde_json::from_value(serde_json::json!([[1000.0, MU_0 * 1000.0]])).unwrap());
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(text.contains("\"bh_curve\""));
+        let back: CustomModel = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, m);
+        let bad = text.replace(&format!("{}", MU_0 * 1000.0), "-1.0");
+        assert!(serde_json::from_str::<CustomModel>(&bad).is_err());
+
+        let (a, b, c, n, l_z): (f64, f64, f64, f64, f64) = (1e-3, 3e-3, 4e-3, 10.0, 0.5);
+        let (b2, c2) = (b * b, c * c);
+        let l_per_m = MU_0 / (8.0 * PI)
+            + MU_0 / (2.0 * PI) * (b / a).ln()
+            + MU_0 / (2.0 * PI)
+                * (c2 * c2 * (c / b).ln() / (c2 - b2).powi(2)
+                    - (3.0 * c2 - b2) / (4.0 * (c2 - b2)));
+        let built = m.build().unwrap();
+        assert_eq!(built.bh_curves().len(), 1);
+        let p = built.nonlinear_magnetostatic_problem().unwrap();
+        let sol = crate::nonlinear::solve_nonlinear(
+            &p,
+            &[2.0],
+            &crate::nonlinear::NewtonOptions::default(),
+        )
+        .unwrap();
+        let l_diff = sol.l_differential_h_per_m[0][0];
+        assert!((l_diff / (n * n * l_per_m) - 1.0).abs() < 0.01, "{l_diff}");
+        let tr = built.transient(&[("loop".into(), 0.1)]).unwrap();
+        assert_eq!(tr.bh.len(), 1);
+        let problem = tr.problem(built.mesh());
+        let mut dev =
+            crate::transient::FieldCircuitDevice::new_nonlinear(&problem, &tr.bh, 0.0).unwrap();
+        assert!(dev.is_nonlinear());
+        let rec = crate::transient::drive(&mut dev, 1e-6, &[vec![2.0], vec![2.0]]).unwrap();
+        let l = n * n * l_z * l_per_m;
+        let w = *rec.w_mag_j.last().unwrap();
+        assert!((w / (0.5 * l * 4.0) - 1.0).abs() < 0.01, "W {w}");
+        assert!(rec.newton_iterations >= 2);
     }
 
     #[test]
