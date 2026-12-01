@@ -181,7 +181,7 @@ pub struct CgSolution {
 }
 
 /// Field of the factorisation: f64 or Complex64.
-trait Scalar:
+pub(crate) trait Scalar:
     Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self>
 {
     const ZERO: Self;

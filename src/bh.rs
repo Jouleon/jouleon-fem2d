@@ -1,0 +1,316 @@
+//! Non-linear magnetic material: an isotropic, single-valued B-H curve (no hysteresis).
+//!
+//! **Interpolation.** The curve is given as points (H_k, B_k), H in A/m and B in T, both
+//! strictly increasing (the origin is added when missing). It is stored as H(B), the
+//! piecewise cubic Hermite interpolant with Fritsch–Carlson tangents: secants
+//! δ_k = (H_{k+1} − H_k)/(B_{k+1} − B_k) > 0, tangents m_k = (δ_{k−1} + δ_k)/2 inside and the
+//! one-sided secant at the ends, limited so that α² + β² ≤ 9 with α = m_k/δ_k,
+//! β = m_{k+1}/δ_k. The interpolant is monotone (dH/dB ≥ 0), passes through every point and
+//! reproduces straight-line data exactly (F. N. Fritsch, R. E. Carlson, "Monotone piecewise
+//! cubic interpolation", SIAM J. Numer. Anal. 17 (1980) 238–246).
+//!
+//! **Above the last point** H is extended linearly with the slope
+//! dH/dB = min(δ_last, 1/μ0): the incremental permeability of a saturated material never drops
+//! below μ0 (B = μ0·(H + M) with M non-decreasing), and straight-line data (a linear material
+//! with μ_r ≥ 1) stays linear.
+//!
+//! **ν(B²) form** used by the Newton solvers: ν(B) = H(B)/B (m/H) with ν(0) = dH/dB(0), and
+//! the Newton term 2·dν/d(B²) = (dH/dB − ν)/B². The element tangent (Jacobian of the residual
+//! ∫ν∇A·∇λ_i dA) of a P1 triangle with constant gradient g = ∇A is
+//! J_ij = area·[ν·∇λ_i·∇λ_j + (dH/dB − ν)/B²·(∇λ_i·g)(∇λ_j·g)], symmetric with eigenvalues ν
+//! (across g) and dH/dB (along g), so it is positive definite on a monotone curve. The energy
+//! density w(B) = ∫_0^B H dB' (J/m³) is convex, which makes the damped Newton method of the
+//! static solver globally convergent (O. Bíró, K. Preis, "Finite element analysis of 3-D
+//! eddy currents", IEEE Trans. Magn. 26 (1990), and J. Jin, *The Finite Element Method in
+//! Electromagnetics*, 3rd ed., §4.5.3).
+
+use jouleon_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::constants::MU_0;
+
+/// A monotone B-H curve (see the [module docs](self)).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<[f64; 2]>", into = "Vec<[f64; 2]>")]
+pub struct BhCurve {
+    /// Knots of B in T, starting with 0.
+    b: Vec<f64>,
+    /// Knots of H in A/m, starting with 0.
+    h: Vec<f64>,
+    /// Hermite tangents dH/dB at the knots, A/(m·T).
+    m: Vec<f64>,
+    /// Slope dH/dB above the last knot, A/(m·T).
+    slope_end: f64,
+    /// Energy density w(B_k) = ∫_0^{B_k} H dB at the knots, J/m³.
+    w: Vec<f64>,
+    /// The points as given (H in A/m, B in T), for serialisation.
+    points: Vec<[f64; 2]>,
+}
+
+impl TryFrom<Vec<[f64; 2]>> for BhCurve {
+    type Error = Error;
+    fn try_from(points: Vec<[f64; 2]>) -> Result<Self> {
+        Self::new(&points)
+    }
+}
+
+impl From<BhCurve> for Vec<[f64; 2]> {
+    fn from(c: BhCurve) -> Self {
+        c.points
+    }
+}
+
+impl BhCurve {
+    /// Curve through the points `[H, B]` (H in A/m, B in T, both finite and ≥ 0, strictly
+    /// increasing; a leading `[0, 0]` is optional and added when missing). At least one point
+    /// with B > 0 is needed.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): no point with B > 0, a non-finite or negative
+    /// value, H or B not strictly increasing.
+    pub fn new(points: &[[f64; 2]]) -> Result<Self> {
+        let mut h = vec![0.0];
+        let mut b = vec![0.0];
+        for (k, &[hk, bk]) in points.iter().enumerate() {
+            if !(hk.is_finite() && bk.is_finite() && hk >= 0.0 && bk >= 0.0) {
+                return Err(Error::InvalidParameter(format!(
+                    "B-H point {k}: H = {hk} A/m and B = {bk} T must be finite and >= 0"
+                )));
+            }
+            if k == 0 && hk == 0.0 && bk == 0.0 {
+                continue;
+            }
+            let (hl, bl) = (h[h.len() - 1], b[b.len() - 1]);
+            if !(hk > hl && bk > bl) {
+                return Err(Error::InvalidParameter(format!(
+                    "B-H point {k}: H and B must increase strictly, got ({hk} A/m, {bk} T) \
+                     after ({hl} A/m, {bl} T)"
+                )));
+            }
+            h.push(hk);
+            b.push(bk);
+        }
+        if b.len() < 2 {
+            return Err(Error::InvalidParameter(
+                "a B-H curve needs at least one point with B > 0".into(),
+            ));
+        }
+        let n = b.len();
+        let delta: Vec<f64> = (0..n - 1)
+            .map(|k| (h[k + 1] - h[k]) / (b[k + 1] - b[k]))
+            .collect();
+        let mut m = vec![0.0; n];
+        m[0] = delta[0];
+        m[n - 1] = delta[n - 2];
+        for k in 1..n - 1 {
+            m[k] = 0.5 * (delta[k - 1] + delta[k]);
+        }
+        for k in 0..n - 1 {
+            let (a, be) = (m[k] / delta[k], m[k + 1] / delta[k]);
+            let s = a * a + be * be;
+            if s > 9.0 {
+                let tau = 3.0 / s.sqrt();
+                m[k] = tau * a * delta[k];
+                m[k + 1] = tau * be * delta[k];
+            }
+        }
+        let slope_end = delta[n - 2].min(1.0 / MU_0);
+        let mut c = Self {
+            b,
+            h,
+            m,
+            slope_end,
+            w: vec![0.0; n],
+            points: points.to_vec(),
+        };
+        for k in 1..n {
+            // Simpson's rule is exact for the cubic H(B) on a segment.
+            let (b0, b1) = (c.b[k - 1], c.b[k]);
+            let mid = c.h_and_slope(0.5 * (b0 + b1)).0;
+            c.w[k] = c.w[k - 1] + (b1 - b0) / 6.0 * (c.h[k - 1] + 4.0 * mid + c.h[k]);
+        }
+        Ok(c)
+    }
+
+    /// The points as given, `[H in A/m, B in T]`.
+    pub fn points(&self) -> &[[f64; 2]] {
+        &self.points
+    }
+
+    /// Segment index k with B_k ≤ b < B_{k+1}, or `None` above the last knot.
+    fn segment(&self, b: f64) -> Option<usize> {
+        let k = self.b.partition_point(|&x| x <= b);
+        (k < self.b.len()).then(|| k.saturating_sub(1))
+    }
+
+    /// (H in A/m, dH/dB in A/(m·T)) at |B| = `b` (T).
+    fn h_and_slope(&self, b: f64) -> (f64, f64) {
+        let b = b.abs();
+        match self.segment(b) {
+            None => {
+                let n = self.b.len() - 1;
+                (self.h[n] + self.slope_end * (b - self.b[n]), self.slope_end)
+            }
+            Some(k) => {
+                let d = self.b[k + 1] - self.b[k];
+                let t = (b - self.b[k]) / d;
+                let (t2, t3) = (t * t, t * t * t);
+                let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+                let h10 = t3 - 2.0 * t2 + t;
+                let h01 = -2.0 * t3 + 3.0 * t2;
+                let h11 = t3 - t2;
+                let hv = h00 * self.h[k]
+                    + h10 * d * self.m[k]
+                    + h01 * self.h[k + 1]
+                    + h11 * d * self.m[k + 1];
+                let dh = (6.0 * t2 - 6.0 * t) / d * self.h[k]
+                    + (3.0 * t2 - 4.0 * t + 1.0) * self.m[k]
+                    + (-6.0 * t2 + 6.0 * t) / d * self.h[k + 1]
+                    + (3.0 * t2 - 2.0 * t) * self.m[k + 1];
+                (hv, dh)
+            }
+        }
+    }
+
+    /// Field strength H(|B|) in A/m for the flux density `b` in T.
+    pub fn h(&self, b: f64) -> f64 {
+        self.h_and_slope(b).0
+    }
+
+    /// Incremental reluctivity dH/dB at |B| = `b` (T), in m/H (= A/(m·T)), ≥ 0.
+    pub fn dh_db(&self, b: f64) -> f64 {
+        self.h_and_slope(b).1
+    }
+
+    /// Reluctivity ν = H/B at |B| = `b` (T), in m/H; ν(0) = dH/dB(0).
+    pub fn nu(&self, b: f64) -> f64 {
+        self.newton_terms(b * b).0
+    }
+
+    /// (ν in m/H, (dH/dB − ν)/B² in m/(H·T²)) at B² = `b2` (T²): the two coefficients of the
+    /// element tangent (module docs). Below 1e-9 of the first knot the limits ν(0) and 0.
+    pub(crate) fn newton_terms(&self, b2: f64) -> (f64, f64) {
+        let b = b2.max(0.0).sqrt();
+        if b <= 1e-9 * self.b[1] {
+            return (self.m[0], 0.0);
+        }
+        let (hv, dh) = self.h_and_slope(b);
+        let nu = hv / b;
+        (nu, (dh - nu) / (b * b))
+    }
+
+    /// Magnetic energy density w(|B|) = ∫_0^|B| H dB' in J/m³ for `b` in T.
+    pub fn energy_density(&self, b: f64) -> f64 {
+        let b = b.abs();
+        match self.segment(b) {
+            None => {
+                let n = self.b.len() - 1;
+                let db = b - self.b[n];
+                self.w[n] + self.h[n] * db + 0.5 * self.slope_end * db * db
+            }
+            Some(k) => {
+                let mid = self.h(0.5 * (self.b[k] + b));
+                self.w[k] + (b - self.b[k]) / 6.0 * (self.h[k] + 4.0 * mid + self.h(b))
+            }
+        }
+    }
+
+    /// Flux density B in T at the field strength `h` (A/m, ≥ 0): the inverse of
+    /// [`BhCurve::h`] (bisection on the monotone curve, to 1e-14 relative).
+    pub fn b(&self, h: f64) -> f64 {
+        let h = h.abs();
+        let n = self.b.len() - 1;
+        if h >= self.h[n] {
+            return self.b[n] + (h - self.h[n]) / self.slope_end;
+        }
+        let k = self.h.partition_point(|&x| x <= h).saturating_sub(1);
+        let (mut lo, mut hi) = (self.b[k], self.b[k + 1]);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if self.h(mid) < h {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if hi - lo <= 1e-14 * hi {
+                break;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn straight_line_data_is_linear_everywhere() {
+        // μ_r = 1000: H = B/(μ0·μ_r) exactly, also above the last point (slope ≤ 1/μ0).
+        let mu = MU_0 * 1000.0;
+        let c = BhCurve::new(&[[100.0, 100.0 * mu], [300.0, 300.0 * mu]]).unwrap();
+        for b in [0.0, 1e-6, 0.05, 0.2, 0.37, 2.0, 10.0] {
+            assert!(
+                (c.h(b) - b / mu).abs() <= 1e-12 * (b / mu).max(1e-30),
+                "{b}"
+            );
+            assert!((c.dh_db(b) - 1.0 / mu).abs() < 1e-9 / mu);
+            assert!((c.nu(b) - 1.0 / mu).abs() < 1e-9 / mu);
+            // w = B²/(2μ) for a linear material.
+            assert!((c.energy_density(b) - b * b / (2.0 * mu)).abs() <= 1e-12 * b * b / mu);
+            assert!((c.b(b / mu) - b).abs() <= 1e-12 * b.max(1e-30));
+        }
+        let (_, k) = c.newton_terms(0.04);
+        assert!(k.abs() < 1e-6 / mu);
+    }
+
+    #[test]
+    fn passes_through_points_is_monotone_and_saturates_to_mu0() {
+        let pts = [
+            [0.0, 0.0],
+            [50.0, 0.5],
+            [100.0, 1.0],
+            [300.0, 1.4],
+            [2000.0, 1.7],
+            [20000.0, 1.9],
+        ];
+        let c = BhCurve::new(&pts).unwrap();
+        for &[h, b] in &pts {
+            assert!((c.h(b) - h).abs() < 1e-9 * h.max(1.0));
+        }
+        let mut last = -1.0;
+        for k in 0..=2000 {
+            let b = 2.2 * k as f64 / 2000.0;
+            let h = c.h(b);
+            assert!(h >= last && c.dh_db(b) >= -1e-9, "{b}");
+            last = h;
+        }
+        // Above 1.9 T: secant (20000 − 2000)/0.2 = 90 000 A/(m·T) < 1/μ0 ≈ 795 775, kept.
+        assert!((c.dh_db(2.5) - 90_000.0).abs() < 1e-6);
+        // A steep last secant is clamped to 1/μ0.
+        let c2 = BhCurve::new(&[[10.0, 1.0], [1e6, 1.1]]).unwrap();
+        assert!((c2.dh_db(3.0) - 1.0 / MU_0).abs() < 1e-6);
+        // Energy: d w/dB = H (central difference).
+        for b in [0.3, 1.2, 1.8, 2.4] {
+            let e = 1e-6;
+            let dw = (c.energy_density(b + e) - c.energy_density(b - e)) / (2.0 * e);
+            assert!((dw / c.h(b) - 1.0).abs() < 1e-6, "{b}");
+        }
+    }
+
+    #[test]
+    fn bad_curves_and_json() {
+        assert!(BhCurve::new(&[]).is_err());
+        assert!(BhCurve::new(&[[0.0, 0.0]]).is_err());
+        assert!(BhCurve::new(&[[10.0, 1.0], [5.0, 1.2]]).is_err());
+        assert!(BhCurve::new(&[[10.0, 1.0], [20.0, 1.0]]).is_err());
+        assert!(BhCurve::new(&[[f64::NAN, 1.0]]).is_err());
+        assert!(BhCurve::new(&[[-1.0, 1.0]]).is_err());
+        let c: BhCurve = serde_json::from_str("[[0, 0], [100, 1.0], [1000, 1.5]]").unwrap();
+        assert_eq!(c.points().len(), 3);
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            "[[0.0,0.0],[100.0,1.0],[1000.0,1.5]]"
+        );
+        assert!(serde_json::from_str::<BhCurve>("[[100, 1.0], [50, 1.5]]").is_err());
+    }
+}

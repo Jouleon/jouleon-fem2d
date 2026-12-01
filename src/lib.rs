@@ -37,12 +37,15 @@
 //! - [`thermal`]: F6 planar steady-state heat conduction (fixed temperature, convection,
 //!   adiabatic), heat flow per boundary, F3 → F6 coupling and the electro-thermal σ(T) fixed
 //!   point (V12-FEM-01).
+//! - [`bh`]: monotone B-H curves of non-linear magnetic materials; [`nonlinear`]: F2 with
+//!   B-H curves (damped Newton), flux linkage and L(I) tables (V20-FEM-01).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
 pub mod axisymmetric;
+pub mod bh;
 pub mod constants;
 pub mod current_flow;
 pub mod custom;
@@ -55,6 +58,7 @@ pub mod geometry;
 pub mod gmsh;
 pub mod magnetostatics;
 pub mod mesh;
+pub mod nonlinear;
 pub mod observe;
 pub mod poisson;
 pub mod sparse;

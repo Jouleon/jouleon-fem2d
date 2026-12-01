@@ -130,7 +130,7 @@ pub(crate) fn check_part(mesh: &Mesh, part: &CoilPart, ci: usize, k: usize) -> R
 
 /// Load vector of `coil` at I = 1 A: g_v = Σ_k d_k·N_k/S_k·∫_{S_k} λ_v dA = d_k·N_k/S_k·A_t/3
 /// per triangle vertex (A/m² · m² = A). Also returns the part areas in m².
-fn coil_load(mesh: &Mesh, coil: &Coil, ci: usize) -> Result<(Vec<f64>, Vec<f64>)> {
+pub(crate) fn coil_load(mesh: &Mesh, coil: &Coil, ci: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     if coil.parts.is_empty() {
         return Err(Error::InvalidParameter(format!("coil {ci} has no parts")));
     }
