@@ -449,6 +449,7 @@ pub fn solve_nonlinear(
     solve_with(problem, &s, currents, None, options)
 }
 
+#[allow(clippy::needless_range_loop)]
 fn solve_with(
     problem: &NonlinearMagnetostaticProblem<'_>,
     s: &Setup,

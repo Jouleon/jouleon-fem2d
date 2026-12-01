@@ -61,17 +61,18 @@
 //! circuit); Vlach & Singhal, *Computer Methods for Circuit Analysis and Design*, 2nd ed.,
 //! ch. 13 (companion models).
 
-use jouleon_core::circuit::CompanionDevice;
+use jouleon_core::circuit::{CompanionDevice, Linearization, MAX_NEWTON_ITERATIONS};
 use jouleon_core::{Error, Result};
 
-use crate::constants::MU_0;
+use crate::bh::BhCurve;
 use crate::eddy::{DirichletBoundary, EddyConductor};
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
 use crate::magnetostatics::CoilPart;
 use crate::mesh::Mesh;
+use crate::nonlinear::{element_tangent, laws, Law};
 use crate::observe::{unobserved, Observer, Tracker};
-use crate::sparse::{solve_cg_tracked, CgOptions, CsrMatrix};
+use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, Preconditioner, RealPrecond};
 
 /// Relative residual of every PCG solve of the transient (dimensionless).
 const CG_TOL: f64 = 1e-11;
@@ -137,9 +138,15 @@ pub struct TransientFieldResult {
     pub vertices: usize,
     /// Number of mesh triangles.
     pub triangles: usize,
-    /// Number of PCG solves of the run (conductor solves per step size plus one history solve
-    /// per step that was not already converged from its start vector; diagnostic).
+    /// Number of PCG solves of the run (conductor solves per step size, or per Newton
+    /// linearisation of a non-linear device, plus one history solve per step or
+    /// linearisation that was not already converged from its start vector; diagnostic).
     pub pcg_solves: usize,
+    /// PCG iterations of all solves of the run (count; diagnostic).
+    pub cg_iterations: usize,
+    /// Newton linearisations of a non-linear device (count, including the one of
+    /// [`FieldCircuitDevice::companion_resistance`]; 0 for a linear device).
+    pub newton_iterations: usize,
 }
 
 /// Assembled data that does not depend on h.
@@ -147,7 +154,11 @@ pub struct TransientFieldResult {
 struct Assembly {
     triangles: Vec<[usize; 3]>,
     elements: Vec<P1Element>,
-    nu: Vec<f64>,
+    /// Magnetic law per triangle (ν or a B-H curve).
+    law: Vec<Law>,
+    curves: Vec<BhCurve>,
+    /// Some triangle has a B-H curve.
+    nonlinear: bool,
     /// σ per triangle in S/m (0 in stranded parts).
     sig: Vec<f64>,
     /// Solid conductor per triangle (listed first, then floating).
@@ -179,6 +190,7 @@ struct Assembly {
 struct StepData {
     h: f64,
     s: CsrMatrix,
+    pre: RealPrecond,
     x: Vec<Vec<f64>>,
     y: Vec<Vec<f64>>,
     q_inv: Vec<Vec<f64>>,
@@ -208,7 +220,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
+fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<Assembly> {
     let mesh = p.mesh;
     if !(p.length_z > 0.0 && p.length_z.is_finite()) {
         return Err(Error::InvalidParameter(format!(
@@ -224,17 +236,9 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
     let nt = mesh.triangles.len();
     let nv = mesh.vertices.len();
     let nw = p.windings.len();
-    let mut nu = Vec::with_capacity(nt);
+    let (law, curves) = laws(mesh, p.mu_r, bh)?;
     let mut sig = Vec::with_capacity(nt);
     for &m in &mesh.triangle_materials {
-        let mu_r = lookup(p.mu_r, m)
-            .ok_or_else(|| Error::InvalidParameter(format!("no mu_r for material {}", m.0)))?;
-        if !(mu_r > 0.0 && mu_r.is_finite()) {
-            return Err(Error::InvalidParameter(format!(
-                "mu_r of material {} must be finite and > 0, got {mu_r}",
-                m.0
-            )));
-        }
         let s = lookup(p.sigma, m).unwrap_or(0.0);
         if !(s >= 0.0 && s.is_finite()) {
             return Err(Error::InvalidParameter(format!(
@@ -242,9 +246,9 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
                 m.0
             )));
         }
-        nu.push(1.0 / (MU_0 * mu_r));
         sig.push(s);
     }
+    let nonlinear = law.iter().any(|l| matches!(l, Law::Curve(_)));
     let mut elements = Vec::with_capacity(nt);
     for t in 0..nt {
         elements.push(P1Element::of(mesh, t)?);
@@ -388,7 +392,11 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
     let mut g = vec![0.0; nc];
     for t in 0..nt {
         let el = &elements[t];
-        let ke = el.stiffness(nu[t]);
+        // B-H triangles enter the system matrix through the Newton tangent only.
+        let ke = match law[t] {
+            Law::Linear(nu) => Some(el.stiffness(nu)),
+            Law::Curve(_) => None,
+        };
         let tri = mesh.triangles[t];
         let ms = sig[t] * el.area / 12.0;
         for i in 0..3 {
@@ -401,7 +409,9 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
                 if fj == usize::MAX {
                     continue;
                 }
-                k_trip.push((fi, fj, ke[i][j]));
+                if let Some(ke) = &ke {
+                    k_trip.push((fi, fj, ke[i][j]));
+                }
                 if ms > 0.0 {
                     m_trip.push((fi, fj, if i == j { 2.0 * ms } else { ms }));
                 }
@@ -421,7 +431,9 @@ fn assemble(p: &TransientProblem<'_>) -> Result<Assembly> {
     Ok(Assembly {
         triangles: mesh.triangles.clone(),
         elements,
-        nu,
+        law,
+        curves,
+        nonlinear,
         sig,
         owner,
         stranded_owner,
@@ -487,45 +499,53 @@ fn dense_solve(mut m: Vec<Vec<f64>>, mut b: Vec<Vec<f64>>) -> Result<Vec<Vec<f64
 }
 
 /// PCG solve of S·x = b from the start vector `guess` (the correction is solved, with the
-/// tolerance relative to ‖b‖). Returns the solution and the iteration count.
+/// tolerance relative to ‖b‖). Returns the solution, the number of PCG solves (0 or 1) and
+/// the PCG iterations.
 fn solve_from(
     s: &CsrMatrix,
+    pre: &RealPrecond,
     b: &[f64],
     guess: Option<&[f64]>,
     tracker: &mut Tracker<'_>,
-) -> Result<(Vec<f64>, usize)> {
+) -> Result<(Vec<f64>, usize, usize)> {
     let b_norm = dot(b, b).sqrt();
     if b_norm == 0.0 {
-        return Ok((vec![0.0; b.len()], 0));
+        return Ok((vec![0.0; b.len()], 0, 0));
     }
     let Some(x0) = guess else {
-        let x = solve_cg_tracked(
+        let sol = pcg_tracked(
             s,
             b,
             &CgOptions {
                 rel_tol: CG_TOL,
                 max_iter: None,
             },
+            pre,
             tracker,
         )?;
-        return Ok((x, 1));
+        return Ok((sol.x, 1, sol.iterations));
     };
     let sx = s.mul_vec(x0)?;
     let r: Vec<f64> = b.iter().zip(&sx).map(|(b, v)| b - v).collect();
     let r_norm = dot(&r, &r).sqrt();
     if r_norm <= CG_TOL * b_norm {
-        return Ok((x0.to_vec(), 0));
+        return Ok((x0.to_vec(), 0, 0));
     }
-    let dx = solve_cg_tracked(
+    let dx = pcg_tracked(
         s,
         &r,
         &CgOptions {
             rel_tol: (CG_TOL * b_norm / r_norm).min(0.5),
             max_iter: None,
         },
+        pre,
         tracker,
     )?;
-    Ok((x0.iter().zip(&dx).map(|(a, b)| a + b).collect(), 1))
+    Ok((
+        x0.iter().zip(&dx.x).map(|(a, b)| a + b).collect(),
+        1,
+        dx.iterations,
+    ))
 }
 
 /// Runs `f` with the device's tracker, or with a tracker that never stops.
@@ -538,6 +558,190 @@ fn track<'t, T>(
         None => unobserved(1, f),
     }
 }
+
+/// Solve counters of one call (PCG solves, PCG iterations).
+#[derive(Debug, Clone, Copy, Default)]
+struct Counts {
+    solves: usize,
+    iterations: usize,
+}
+
+/// Conductor solves and the companion for the system matrix `s` (S = K + M_σ/h, or its
+/// Newton tangent) of step size `h`.
+fn step_data(
+    asm: &Assembly,
+    tracker: &mut Option<Tracker<'_>>,
+    first_step: bool,
+    h: f64,
+    s: CsrMatrix,
+    kind: Preconditioner,
+    counts: &mut Counts,
+) -> Result<StepData> {
+    let nc = asm.c.len();
+    let nw = asm.d.len();
+    let lz = asm.length_z;
+    let pre = RealPrecond::new(&s, kind)?;
+    let (x, y) = track(tracker, |t| {
+        if first_step {
+            t.begin_step(0)?;
+        }
+        let n = nc + nw;
+        let mut x = Vec::with_capacity(nc);
+        for (k, c) in asm.c.iter().enumerate() {
+            let (v, so, it) = t.part(k, n, |t| solve_from(&s, &pre, c, None, t))?;
+            counts.solves += so;
+            counts.iterations += it;
+            x.push(v);
+        }
+        let mut y = Vec::with_capacity(nw);
+        for (w, d) in asm.d.iter().enumerate() {
+            let (v, so, it) = t.part(nc + w, n, |t| solve_from(&s, &pre, d, None, t))?;
+            counts.solves += so;
+            counts.iterations += it;
+            y.push(v);
+        }
+        Ok((x, y))
+    })?;
+    // Q_kj = G_k δ_kj − c_kᵀX_j/h.
+    let q: Vec<Vec<f64>> = (0..nc)
+        .map(|i| {
+            (0..nc)
+                .map(|j| -dot(&asm.c[i], &x[j]) / h + if i == j { asm.g[i] } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let ident: Vec<Vec<f64>> = (0..nc)
+        .map(|j| (0..nc).map(|i| if i == j { 1.0 } else { 0.0 }).collect())
+        .collect();
+    // Columns of Q⁻¹ (q_inv[j] = column j).
+    let q_inv = if nc > 0 {
+        dense_solve(q, ident)?
+    } else {
+        Vec::new()
+    };
+    // u_i = Q⁻¹(E + C·Y/h), column w: rhs_k = E_kw + c_kᵀY_w/h.
+    let mut u_i = vec![vec![0.0; nw]; nc];
+    for w in 0..nw {
+        let rhs: Vec<f64> = (0..nc)
+            .map(|k| asm.e[k][w] + dot(&asm.c[k], &y[w]) / h)
+            .collect();
+        for k in 0..nc {
+            u_i[k][w] = (0..nc).map(|j| q_inv[j][k] * rhs[j]).sum();
+        }
+    }
+    let dx: Vec<Vec<f64>> = (0..nw)
+        .map(|w| (0..nc).map(|k| dot(&asm.d[w], &x[k])).collect())
+        .collect();
+    let mut r_eq = vec![0.0; nw * nw];
+    for w in 0..nw {
+        for v in 0..nw {
+            let mut r = 0.0;
+            for k in 0..nc {
+                r += lz * asm.e[k][w] * u_i[k][v] + lz / h * dx[w][k] * u_i[k][v];
+            }
+            r += lz / h * dot(&asm.d[w], &y[v]);
+            if w == v {
+                r += asm.r_dc[w];
+            }
+            r_eq[w * nw + v] = r;
+        }
+    }
+    if r_eq.iter().any(|v| !v.is_finite()) {
+        return Err(Error::NonFinite("field companion resistance R_eq".into()));
+    }
+    Ok(StepData {
+        h,
+        s,
+        pre,
+        x,
+        y,
+        q_inv,
+        u_i,
+        dx,
+        r_eq,
+    })
+}
+
+/// History of the step ending at `t` for the right-hand side `b` = M_σ·A_old/h (+ the Newton
+/// terms): A_h = S⁻¹b, u_0 and v_hist (module docs).
+#[allow(clippy::too_many_arguments)]
+fn history_of(
+    asm: &Assembly,
+    st: &StepData,
+    tracker: &mut Option<Tracker<'_>>,
+    step_index: usize,
+    t: f64,
+    a_old: &[f64],
+    b: &[f64],
+    guess: Option<&[f64]>,
+    counts: &mut Counts,
+) -> Result<Pending> {
+    let h = st.h;
+    let nc = asm.c.len();
+    let nw = asm.d.len();
+    let lz = asm.length_z;
+    let (a_h, so, it) = track(tracker, |tr| {
+        tr.begin_step(step_index)?;
+        solve_from(&st.s, &st.pre, b, guess, tr)
+    })?;
+    counts.solves += so;
+    counts.iterations += it;
+    let diff: Vec<f64> = a_h.iter().zip(a_old).map(|(a, o)| a - o).collect();
+    let bc: Vec<f64> = (0..nc).map(|k| dot(&asm.c[k], &diff) / h).collect();
+    let u0: Vec<f64> = (0..nc)
+        .map(|k| (0..nc).map(|j| st.q_inv[j][k] * bc[j]).sum())
+        .collect();
+    let v_hist: Vec<f64> = (0..nw)
+        .map(|w| {
+            let mut v = lz / h * dot(&asm.d[w], &diff);
+            for (k, u0k) in u0.iter().enumerate() {
+                v += lz * asm.e[k][w] * u0k + lz / h * st.dx[w][k] * u0k;
+            }
+            v
+        })
+        .collect();
+    if v_hist.iter().any(|v| !v.is_finite()) {
+        return Err(Error::NonFinite("field history voltage v_hist".into()));
+    }
+    Ok(Pending {
+        t,
+        h,
+        a_h,
+        u0,
+        v_hist,
+    })
+}
+
+/// Applied fields u (V/m) and vector potential A (free vertices, Wb/m) of the linearised
+/// step for the winding currents `i` (A): u = u_0 + U_i·i, A = A_h + Σ X_k·u_k + Σ Y_w·i_w.
+fn field_at(st: &StepData, pd: &Pending, i: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let nc = st.x.len();
+    let u: Vec<f64> = (0..nc)
+        .map(|k| {
+            pd.u0[k]
+                + i.iter()
+                    .enumerate()
+                    .map(|(w, iw)| st.u_i[k][w] * iw)
+                    .sum::<f64>()
+        })
+        .collect();
+    let mut a = pd.a_h.clone();
+    for (k, xk) in st.x.iter().enumerate() {
+        for (av, xv) in a.iter_mut().zip(xk) {
+            *av += xv * u[k];
+        }
+    }
+    for (w, yw) in st.y.iter().enumerate() {
+        for (av, yv) in a.iter_mut().zip(yw) {
+            *av += yv * i[w];
+        }
+    }
+    (u, a)
+}
+
+/// Relative change of the Newton iterate of the field (max norm) below which a non-linear
+/// step counts as converged (dimensionless).
+const NEWTON_TOL: f64 = 1e-9;
 
 /// The F5 field region as an n-port of the MNA transient solver: one port per winding
 /// ([`Winding`]), implementing [`CompanionDevice`] (see the module docs for the equations and
@@ -558,6 +762,9 @@ pub struct FieldCircuitDevice<'a> {
     average_from: f64,
     tracker: Option<Tracker<'a>>,
     accepted: usize,
+    preconditioner: Preconditioner,
+    /// Newton iterate of the field (free vertices, Wb/m) of a non-linear device.
+    a_star: Vec<f64>,
 }
 
 impl std::fmt::Debug for FieldCircuitDevice<'_> {
@@ -566,6 +773,7 @@ impl std::fmt::Debug for FieldCircuitDevice<'_> {
             .field("windings", &self.asm.r_dc.len())
             .field("vertices", &self.asm.nv)
             .field("accepted", &self.accepted)
+            .field("nonlinear", &self.asm.nonlinear)
             .finish_non_exhaustive()
     }
 }
@@ -582,12 +790,29 @@ impl<'a> FieldCircuitDevice<'a> {
     /// and positive, σ not finite and ≥ 0, length_z not finite and > 0, no Dirichlet vertex, a
     /// degenerate triangle, a non-finite `average_from`.
     pub fn new(problem: &TransientProblem<'_>, average_from: f64) -> Result<Self> {
+        Self::new_nonlinear(problem, &[], average_from)
+    }
+
+    /// As [`FieldCircuitDevice::new`] with B-H curves (V20-FEM-01): a material in `bh` uses
+    /// its curve instead of μ_r (its μ_r entry may be missing; one curve per material). Every
+    /// step is then solved by Newton–Raphson ([`CompanionDevice::linearize`], the tangent
+    /// S_T = K + J_nl(A*) + M_σ/h replaces S in the module docs and the right-hand side gains
+    /// J_nl(A*)·A* − N_nl(A*)); a step is converged when the field update is below 1e-9 of
+    /// max |A|. With an empty `bh` this is [`FieldCircuitDevice::new`]. Energies and the
+    /// numerical dissipation of the record use w(B) of the curve.
+    ///
+    /// Errors: those of [`FieldCircuitDevice::new`], a material with two curves.
+    pub fn new_nonlinear(
+        problem: &TransientProblem<'_>,
+        bh: &[(MaterialId, BhCurve)],
+        average_from: f64,
+    ) -> Result<Self> {
         if !average_from.is_finite() {
             return Err(Error::InvalidParameter(format!(
                 "average_from must be finite s, got {average_from}"
             )));
         }
-        let asm = assemble(problem)?;
+        let asm = assemble(problem, bh)?;
         let nw = asm.r_dc.len();
         let nt = asm.triangles.len();
         let nf = asm.free.len();
@@ -603,6 +828,8 @@ impl<'a> FieldCircuitDevice<'a> {
             vertices: asm.nv,
             triangles: nt,
             pcg_solves: 0,
+            cg_iterations: 0,
+            newton_iterations: 0,
         };
         Ok(Self {
             asm,
@@ -616,6 +843,8 @@ impl<'a> FieldCircuitDevice<'a> {
             average_from,
             tracker: None,
             accepted: 0,
+            preconditioner: Preconditioner::default(),
+            a_star: vec![0.0; nf],
         })
     }
 
@@ -635,6 +864,29 @@ impl<'a> FieldCircuitDevice<'a> {
         let mut d = Self::new(problem, average_from)?;
         d.tracker = Some(Tracker::new(observer, steps));
         Ok(d)
+    }
+
+    /// Attaches a progress observer for a run of `steps` time steps (as
+    /// [`FieldCircuitDevice::with_observer`]), e.g. to a device of
+    /// [`FieldCircuitDevice::new_nonlinear`].
+    pub fn observe(mut self, observer: Observer<'a>, steps: usize) -> Self {
+        self.tracker = Some(Tracker::new(observer, steps));
+        self
+    }
+
+    /// Selects the PCG preconditioner (default [`Preconditioner::Ic0`]); it changes the
+    /// iteration count, not the result. Takes effect at the next step size.
+    pub fn set_preconditioner(&mut self, preconditioner: Preconditioner) {
+        if preconditioner != self.preconditioner {
+            self.preconditioner = preconditioner;
+            self.step = None;
+            self.pending = None;
+        }
+    }
+
+    /// Whether the device has B-H curves (Newton per step).
+    pub fn is_nonlinear(&self) -> bool {
+        self.asm.nonlinear
     }
 
     /// Reports the end of the run (fraction 1) to the observer, if there is one.
@@ -662,106 +914,59 @@ impl<'a> FieldCircuitDevice<'a> {
         r
     }
 
-    fn prepare(&mut self, h: f64) -> Result<()> {
+    fn check_h(h: f64) -> Result<()> {
         if !(h > 0.0 && h.is_finite()) {
             return Err(Error::InvalidParameter(format!(
                 "h must be finite and > 0 s, got {h}"
             )));
         }
+        Ok(())
+    }
+
+    fn add_counts(&mut self, c: Counts) {
+        self.rec.pcg_solves += c.solves;
+        self.rec.cg_iterations += c.iterations;
+    }
+
+    /// Linear device: conductor solves for the step size h (once per h).
+    fn prepare(&mut self, h: f64) -> Result<()> {
+        Self::check_h(h)?;
         if self.step.as_ref().is_some_and(|s| s.h == h) {
             return Ok(());
         }
-        let asm = &self.asm;
-        let nf = asm.free.len();
-        let nc = asm.c.len();
-        let nw = asm.d.len();
-        let lz = asm.length_z;
-        let mut trip = asm.k_trip.clone();
-        trip.extend(asm.m_trip.iter().map(|&(i, j, m)| (i, j, m / h)));
+        let nf = self.asm.free.len();
+        let mut trip = self.asm.k_trip.clone();
+        trip.extend(self.asm.m_trip.iter().map(|&(i, j, m)| (i, j, m / h)));
         let s = CsrMatrix::from_triplets(nf, trip)?;
-        let mut iterations = 0;
-        let (x, y) = track(&mut self.tracker, |t| {
-            if self.accepted == 0 {
-                t.begin_step(0)?;
-            }
-            let n = nc + nw;
-            let mut x = Vec::with_capacity(nc);
-            for (k, c) in asm.c.iter().enumerate() {
-                let (v, it) = t.part(k, n, |t| solve_from(&s, c, None, t))?;
-                iterations += it;
-                x.push(v);
-            }
-            let mut y = Vec::with_capacity(nw);
-            for (w, d) in asm.d.iter().enumerate() {
-                let (v, it) = t.part(nc + w, n, |t| solve_from(&s, d, None, t))?;
-                iterations += it;
-                y.push(v);
-            }
-            Ok((x, y))
-        })?;
-        self.rec.pcg_solves += iterations;
-        // Q_kj = G_k δ_kj − c_kᵀX_j/h.
-        let q: Vec<Vec<f64>> = (0..nc)
-            .map(|i| {
-                (0..nc)
-                    .map(|j| -dot(&asm.c[i], &x[j]) / h + if i == j { asm.g[i] } else { 0.0 })
-                    .collect()
-            })
-            .collect();
-        let ident: Vec<Vec<f64>> = (0..nc)
-            .map(|j| (0..nc).map(|i| if i == j { 1.0 } else { 0.0 }).collect())
-            .collect();
-        // Columns of Q⁻¹ (q_inv[j] = column j).
-        let q_inv = if nc > 0 {
-            dense_solve(q, ident)?
-        } else {
-            Vec::new()
-        };
-        // u_i = Q⁻¹(E + C·Y/h), column w: rhs_k = E_kw + c_kᵀY_w/h.
-        let mut u_i = vec![vec![0.0; nw]; nc];
-        for w in 0..nw {
-            let rhs: Vec<f64> = (0..nc)
-                .map(|k| asm.e[k][w] + dot(&asm.c[k], &y[w]) / h)
-                .collect();
-            for k in 0..nc {
-                u_i[k][w] = (0..nc).map(|j| q_inv[j][k] * rhs[j]).sum();
-            }
-        }
-        let dx: Vec<Vec<f64>> = (0..nw)
-            .map(|w| (0..nc).map(|k| dot(&asm.d[w], &x[k])).collect())
-            .collect();
-        let mut r_eq = vec![0.0; nw * nw];
-        for w in 0..nw {
-            for v in 0..nw {
-                let mut r = 0.0;
-                for k in 0..nc {
-                    r += lz * asm.e[k][w] * u_i[k][v] + lz / h * dx[w][k] * u_i[k][v];
-                }
-                r += lz / h * dot(&asm.d[w], &y[v]);
-                if w == v {
-                    r += asm.r_dc[w];
-                }
-                r_eq[w * nw + v] = r;
-            }
-        }
-        if r_eq.iter().any(|v| !v.is_finite()) {
-            return Err(Error::NonFinite("field companion resistance R_eq".into()));
-        }
-        self.step = Some(StepData {
+        let mut counts = Counts::default();
+        let st = step_data(
+            &self.asm,
+            &mut self.tracker,
+            self.accepted == 0,
             h,
             s,
-            x,
-            y,
-            q_inv,
-            u_i,
-            dx,
-            r_eq,
-        });
+            self.preconditioner,
+            &mut counts,
+        )?;
+        self.add_counts(counts);
+        self.step = Some(st);
         self.pending = None;
         Ok(())
     }
 
+    /// Start vector of the history solve: linear extrapolation of the last two A_h.
+    fn history_guess(&self) -> Option<Vec<f64>> {
+        match self.a_h_prev.as_slice() {
+            [.., p1, p2] => Some(p1.iter().zip(p2).map(|(a, b)| 2.0 * b - a).collect()),
+            [p] => Some(p.clone()),
+            [] => None,
+        }
+    }
+
     fn compute_history(&mut self, t: f64, h: f64) -> Result<Vec<f64>> {
+        if self.asm.nonlinear {
+            return Ok(self.linearize_step(t, h, None)?.v_hist);
+        }
         self.prepare(h)?;
         if let Some(p) = &self.pending {
             if p.t == t && p.h == h {
@@ -771,49 +976,145 @@ impl<'a> FieldCircuitDevice<'a> {
         let Some(st) = self.step.as_ref() else {
             return Err(Error::InvalidParameter("no step data".into()));
         };
-        let asm = &self.asm;
-        let nc = asm.c.len();
-        let nw = asm.d.len();
-        let lz = asm.length_z;
-        let mut b = asm.m_mat.mul_vec(&self.a_old)?;
+        let mut b = self.asm.m_mat.mul_vec(&self.a_old)?;
         b.iter_mut().for_each(|v| *v /= h);
-        // Start vector: linear extrapolation of the last two history solutions.
-        let guess: Option<Vec<f64>> = match self.a_h_prev.as_slice() {
-            [.., p1, p2] => Some(p1.iter().zip(p2).map(|(a, b)| 2.0 * b - a).collect()),
-            [p] => Some(p.clone()),
-            [] => None,
-        };
-        let step_index = self.accepted;
-        let (a_h, it) = track(&mut self.tracker, |tr| {
-            tr.begin_step(step_index)?;
-            solve_from(&st.s, &b, guess.as_deref(), tr)
-        })?;
-        self.rec.pcg_solves += it;
-        let diff: Vec<f64> = a_h.iter().zip(&self.a_old).map(|(a, o)| a - o).collect();
-        let bc: Vec<f64> = (0..nc).map(|k| dot(&asm.c[k], &diff) / h).collect();
-        let u0: Vec<f64> = (0..nc)
-            .map(|k| (0..nc).map(|j| st.q_inv[j][k] * bc[j]).sum())
-            .collect();
-        let v_hist: Vec<f64> = (0..nw)
-            .map(|w| {
-                let mut v = lz / h * dot(&asm.d[w], &diff);
-                for (k, u0k) in u0.iter().enumerate() {
-                    v += lz * asm.e[k][w] * u0k + lz / h * st.dx[w][k] * u0k;
-                }
-                v
-            })
-            .collect();
-        if v_hist.iter().any(|v| !v.is_finite()) {
-            return Err(Error::NonFinite("field history voltage v_hist".into()));
-        }
-        self.pending = Some(Pending {
+        let guess = self.history_guess();
+        let mut counts = Counts::default();
+        let pd = history_of(
+            &self.asm,
+            st,
+            &mut self.tracker,
+            self.accepted,
             t,
-            h,
-            a_h,
-            u0,
-            v_hist: v_hist.clone(),
-        });
+            &self.a_old,
+            &b,
+            guess.as_deref(),
+            &mut counts,
+        )?;
+        self.add_counts(counts);
+        let v_hist = pd.v_hist.clone();
+        self.pending = Some(pd);
         Ok(v_hist)
+    }
+
+    /// Non-linear device: tangent companion at the iterate `self.a_star` for the step ending
+    /// at `t` (`t` NaN: no history, only R_eq).
+    fn relinearize(&mut self, t: f64, h: f64) -> Result<()> {
+        let asm = &self.asm;
+        let nf = asm.free.len();
+        let (ja, force, jtrip) = nonlinear_terms(asm, &self.a_star);
+        let mut trip = asm.k_trip.clone();
+        trip.extend(jtrip);
+        trip.extend(asm.m_trip.iter().map(|&(i, j, m)| (i, j, m / h)));
+        let s = CsrMatrix::from_triplets(nf, trip)?;
+        let mut counts = Counts::default();
+        let st = step_data(
+            asm,
+            &mut self.tracker,
+            self.accepted == 0,
+            h,
+            s,
+            self.preconditioner,
+            &mut counts,
+        )?;
+        self.rec.newton_iterations += 1;
+        if t.is_nan() {
+            self.add_counts(counts);
+            self.step = Some(st);
+            self.pending = None;
+            return Ok(());
+        }
+        let mut b = asm.m_mat.mul_vec(&self.a_old)?;
+        for ((bv, j), f) in b.iter_mut().zip(&ja).zip(&force) {
+            *bv = *bv / h + j - f;
+        }
+        let guess = match &self.pending {
+            Some(p) if p.t == t && p.h == h => Some(p.a_h.clone()),
+            _ => self.history_guess(),
+        };
+        let pd = history_of(
+            asm,
+            &st,
+            &mut self.tracker,
+            self.accepted,
+            t,
+            &self.a_old,
+            &b,
+            guess.as_deref(),
+            &mut counts,
+        )?;
+        self.add_counts(counts);
+        self.step = Some(st);
+        self.pending = Some(pd);
+        Ok(())
+    }
+
+    /// Newton linearisation of the step ending at `t` (see
+    /// [`CompanionDevice::linearize`]).
+    fn linearize_step(
+        &mut self,
+        t: f64,
+        h: f64,
+        currents: Option<&[f64]>,
+    ) -> Result<Linearization> {
+        Self::check_h(h)?;
+        if !self.asm.nonlinear {
+            let r_eq = self.companion_resistance(h)?;
+            let v_hist = self.compute_history(t, h)?;
+            return Ok(Linearization {
+                r_eq,
+                v_hist,
+                converged: true,
+            });
+        }
+        let current_lin = |s: &Self| -> Result<Linearization> {
+            match (&s.step, &s.pending) {
+                (Some(st), Some(pd)) => Ok(Linearization {
+                    r_eq: st.r_eq.clone(),
+                    v_hist: pd.v_hist.clone(),
+                    converged: true,
+                }),
+                _ => Err(Error::InvalidParameter("no linearisation".into())),
+            }
+        };
+        match currents {
+            None => {
+                self.a_star = self.a_old.clone();
+                self.relinearize(t, h)?;
+                let mut lin = current_lin(self)?;
+                lin.converged = false;
+                Ok(lin)
+            }
+            Some(i) => {
+                let nw = self.windings();
+                if i.len() != nw || i.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::InvalidParameter(format!(
+                        "linearize needs {nw} finite currents in A, got {i:?}"
+                    )));
+                }
+                let pending_ok = self.pending.as_ref().is_some_and(|p| p.t == t && p.h == h);
+                if !pending_ok {
+                    return self.linearize_step(t, h, None);
+                }
+                let (Some(st), Some(pd)) = (&self.step, &self.pending) else {
+                    return Err(Error::InvalidParameter("no linearisation".into()));
+                };
+                let (_, a_new) = field_at(st, pd, i);
+                let scale = a_new.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let change = a_new
+                    .iter()
+                    .zip(&self.a_star)
+                    .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+                if change <= NEWTON_TOL * scale {
+                    return current_lin(self);
+                }
+                self.a_star = a_new;
+                self.relinearize(t, h)?;
+                let mut lin = current_lin(self)?;
+                lin.converged = false;
+                Ok(lin)
+            }
+        }
     }
 
     fn accept_step(&mut self, t: f64, h: f64, i: &[f64], v: &[f64]) -> Result<()> {
@@ -831,22 +1132,8 @@ impl<'a> FieldCircuitDevice<'a> {
             return Err(Error::InvalidParameter("no history for this step".into()));
         };
         let asm = &self.asm;
-        let nc = asm.c.len();
         let lz = asm.length_z;
-        let u: Vec<f64> = (0..nc)
-            .map(|k| pd.u0[k] + (0..nw).map(|w| st.u_i[k][w] * i[w]).sum::<f64>())
-            .collect();
-        let mut a = pd.a_h.clone();
-        for (k, xk) in st.x.iter().enumerate() {
-            for (av, xv) in a.iter_mut().zip(xk) {
-                *av += xv * u[k];
-            }
-        }
-        for (w, yw) in st.y.iter().enumerate() {
-            for (av, yv) in a.iter_mut().zip(yw) {
-                *av += yv * i[w];
-            }
-        }
+        let (u, a) = field_at(st, &pd, i);
         // Full-vertex values of A and ΔA.
         let full = |x: &[f64]| -> Vec<f64> {
             asm.free_index
@@ -872,10 +1159,25 @@ impl<'a> FieldCircuitDevice<'a> {
         for (tix, (el, tri)) in asm.elements.iter().zip(&asm.triangles).enumerate() {
             let av = tri.map(|v| a_f[v]);
             let dv = tri.map(|v| a_f[v] - a_old_f[v]);
-            let ga = el.gradient(av);
             let gd = el.gradient(dv);
-            w_mag += 0.5 * asm.nu[tix] * el.area * (ga[0] * ga[0] + ga[1] * ga[1]);
-            w_num += 0.5 * asm.nu[tix] * el.area * (gd[0] * gd[0] + gd[1] * gd[1]);
+            match asm.law[tix] {
+                Law::Linear(nu) => {
+                    let ga = el.gradient(av);
+                    w_mag += 0.5 * nu * el.area * (ga[0] * ga[0] + ga[1] * ga[1]);
+                    w_num += 0.5 * nu * el.area * (gd[0] * gd[0] + gd[1] * gd[1]);
+                }
+                Law::Curve(_) => {
+                    let (_, _, w) = element_tangent(el, asm.law[tix], &asm.curves, av);
+                    w_mag += w;
+                    // Dissipation estimate with the secant reluctivity of the new state.
+                    let ga = el.gradient(av);
+                    let nu = match asm.law[tix] {
+                        Law::Curve(c) => asm.curves[c].nu(ga[0].hypot(ga[1])),
+                        Law::Linear(nu) => nu,
+                    };
+                    w_num += 0.5 * nu * el.area * (gd[0] * gd[0] + gd[1] * gd[1]);
+                }
+            }
             let p = if let Some(k) = asm.owner[tix] {
                 // w = J/σ = u_k − ΔA/h (P1); mean of w² = (Σw_i² + (Σw_i)²)/12.
                 let wv = dv.map(|d| u[k] - d / h);
@@ -913,22 +1215,61 @@ impl<'a> FieldCircuitDevice<'a> {
             self.a_h_prev.remove(0);
         }
         self.a_h_prev.push(pd.a_h);
-        self.a_old = a;
+        self.a_old = a.clone();
+        self.a_star = a;
         self.accepted += 1;
         Ok(())
     }
 
     /// Companion R_eq(h) of the field region (row-major, windings × windings, Ω); the same as
-    /// [`CompanionDevice::resistance`].
+    /// [`CompanionDevice::resistance`]. For a non-linear device the tangent at the last
+    /// accepted state.
     ///
     /// Errors: those of [`CompanionDevice::resistance`].
     pub fn companion_resistance(&mut self, h: f64) -> Result<Vec<f64>> {
-        self.prepare(h)?;
+        if self.asm.nonlinear {
+            Self::check_h(h)?;
+            self.a_star = self.a_old.clone();
+            self.relinearize(f64::NAN, h)?;
+        } else {
+            self.prepare(h)?;
+        }
         match &self.step {
             Some(s) => Ok(s.r_eq.clone()),
             None => Err(Error::InvalidParameter("no step data".into())),
         }
     }
+}
+
+/// Newton terms of the B-H triangles at the iterate `a` (free vertices): J_nl·a, the internal
+/// force N_nl(a) and the tangent triplets (free rows and columns).
+#[allow(clippy::type_complexity)]
+fn nonlinear_terms(asm: &Assembly, a: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<(usize, usize, f64)>) {
+    let nf = asm.free.len();
+    let mut ja = vec![0.0; nf];
+    let mut force = vec![0.0; nf];
+    let mut trip = Vec::new();
+    for (t, tri) in asm.triangles.iter().enumerate() {
+        if !matches!(asm.law[t], Law::Curve(_)) {
+            continue;
+        }
+        let fi = tri.map(|v| asm.free_index[v]);
+        let av = fi.map(|f| if f == usize::MAX { 0.0 } else { a[f] });
+        let (r, j, _) = element_tangent(&asm.elements[t], asm.law[t], &asm.curves, av);
+        for p in 0..3 {
+            if fi[p] == usize::MAX {
+                continue;
+            }
+            force[fi[p]] += r[p];
+            for q in 0..3 {
+                ja[fi[p]] += j[p][q] * av[q];
+                if fi[q] != usize::MAX {
+                    trip.push((fi[p], fi[q], j[p][q]));
+                }
+            }
+        }
+    }
+    (ja, force, trip)
 }
 
 impl CompanionDevice for FieldCircuitDevice<'_> {
@@ -948,6 +1289,14 @@ impl CompanionDevice for FieldCircuitDevice<'_> {
 
     fn accept(&mut self, t: f64, h: f64, currents: &[f64], voltages: &[f64]) -> Result<()> {
         self.accept_step(t, h, currents, voltages)
+    }
+
+    fn is_nonlinear(&self) -> bool {
+        self.asm.nonlinear
+    }
+
+    fn linearize(&mut self, t: f64, h: f64, currents: Option<&[f64]>) -> Result<Linearization> {
+        self.linearize_step(t, h, currents)
     }
 }
 
@@ -986,7 +1335,12 @@ pub fn run_current_driven_observed(
     Ok(r)
 }
 
-fn drive(
+/// Current-driven run of `dev` (linear or non-linear, see [`run_current_driven`]): each step
+/// of a non-linear device is iterated by Newton at the prescribed currents.
+///
+/// Errors: those of [`run_current_driven`]; [`Error::NoConvergence`] when a non-linear step
+/// does not converge in [`jouleon_core::circuit::MAX_NEWTON_ITERATIONS`] linearisations.
+pub fn drive(
     dev: &mut FieldCircuitDevice<'_>,
     h: f64,
     currents: &[Vec<f64>],
@@ -997,7 +1351,7 @@ fn drive(
             "a current-driven run needs at least one step".into(),
         ));
     }
-    let r_eq = dev.companion_resistance(h)?;
+    let r_eq_linear = dev.companion_resistance(h)?;
     for (k, i) in currents.iter().enumerate() {
         if i.len() != nw || i.iter().any(|x| !x.is_finite()) {
             return Err(Error::InvalidParameter(format!(
@@ -1005,7 +1359,22 @@ fn drive(
             )));
         }
         let t = (k + 1) as f64 * h;
-        let v_hist = dev.compute_history(t, h)?;
+        let (r_eq, v_hist) = if dev.is_nonlinear() {
+            let mut lin = dev.linearize_step(t, h, None)?;
+            let mut n = 0;
+            while !lin.converged {
+                n += 1;
+                if n > MAX_NEWTON_ITERATIONS {
+                    return Err(Error::NoConvergence {
+                        iterations: MAX_NEWTON_ITERATIONS,
+                    });
+                }
+                lin = dev.linearize_step(t, h, Some(i))?;
+            }
+            (lin.r_eq, lin.v_hist)
+        } else {
+            (r_eq_linear.clone(), dev.compute_history(t, h)?)
+        };
         let v: Vec<f64> = (0..nw)
             .map(|w| v_hist[w] + (0..nw).map(|q| r_eq[w * nw + q] * i[q]).sum::<f64>())
             .collect();

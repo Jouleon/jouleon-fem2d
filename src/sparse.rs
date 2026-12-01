@@ -287,6 +287,7 @@ impl<T: Scalar> Ldl0<T> {
     }
 
     /// x ← (L·D·Lᵀ)⁻¹·x in place.
+    #[allow(clippy::needless_range_loop)]
     fn apply(&self, x: &mut [T]) {
         let n = self.d.len();
         for i in 0..n {
@@ -960,6 +961,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn ic0_gives_the_same_solution_in_fewer_iterations() {
         // x = (1, 2, …) gives b = A·x; both preconditioners must reproduce x.
         let a = laplace_2d(30, 0.0);
