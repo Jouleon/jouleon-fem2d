@@ -38,6 +38,8 @@
 //!   adiabatic), heat flow per boundary, F3 → F6 coupling and the electro-thermal σ(T) fixed
 //!   point (V12-FEM-01); axisymmetric F6, σ(T) per conductor region, heat-flux density,
 //!   edge-list boundaries (V20-FEM-02).
+//! - [`axisymmetric_transient`]: axisymmetric F5 (solid rings and stranded coils, current
+//!   driven, backward Euler; V20-FEM-02).
 //! - [`thermal_transient`]: transient F6 (backward Euler / Crank–Nicolson, planar and
 //!   axisymmetric) and F5 → F6 with window-averaged losses (V20-FEM-02).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
@@ -46,6 +48,7 @@
 //! Units: coordinates in m, areas in m², angles in degrees where stated.
 
 pub mod axisymmetric;
+pub mod axisymmetric_transient;
 pub mod constants;
 pub mod current_flow;
 pub mod custom;

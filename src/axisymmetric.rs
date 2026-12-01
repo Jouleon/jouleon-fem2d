@@ -74,7 +74,7 @@ pub struct AxisymmetricInductance {
 
 /// Assembles the axisymmetric stiffness matrix K (unit A/Wb = 1/H, see the module docs) for
 /// the reluctivity ν (m/H, finite and > 0) per triangle.
-fn assemble_axisymmetric(mesh: &Mesh, nu: &[f64]) -> Result<CsrMatrix> {
+pub(crate) fn assemble_axisymmetric(mesh: &Mesh, nu: &[f64]) -> Result<CsrMatrix> {
     let mut triplets = Vec::with_capacity(9 * mesh.triangles.len());
     for (t, tri) in mesh.triangles.iter().enumerate() {
         let e = P1Element::of(mesh, t)?;
@@ -101,7 +101,7 @@ fn assemble_axisymmetric(mesh: &Mesh, nu: &[f64]) -> Result<CsrMatrix> {
 
 /// Load vector of `coil` at I = 1 A: g_v = Σ_k d_k·N_k/S_k·2π·∫ λ_v·r dA with the exact
 /// P1 integral ∫ λ_v·r dA = A_t/12·(r_1 + r_2 + r_3 + r_v) (unit A·m = Wb per (Wb/m)).
-fn coil_load(mesh: &Mesh, coil: &Coil, ci: usize) -> Result<(Vec<f64>, Vec<f64>)> {
+pub(crate) fn coil_load(mesh: &Mesh, coil: &Coil, ci: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     if coil.parts.is_empty() {
         return Err(Error::InvalidParameter(format!("coil {ci} has no parts")));
     }
