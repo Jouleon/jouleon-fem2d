@@ -8,7 +8,8 @@
 //! - [`mesh`]: constrained Delaunay triangulation with quality refinement (minimum angle,
 //!   maximum area), region tagging, uniform (red) refinement (P5-FEM-00, P5-FEM-01).
 //! - [`fe`]: P1 triangle (shape-function gradients, element stiffness), degree-4 quadrature.
-//! - [`sparse`]: CSR matrix and Jacobi-preconditioned conjugate gradients.
+//! - [`sparse`]: CSR matrix, conjugate gradients and COCG with the IC(0) (default) or Jacobi
+//!   preconditioner (V20-FEM-01).
 //! - [`poisson`]: assembly and Dirichlet solve of −∇·(k∇u) = f, L2/H1 error norms.
 //! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01), observed order
 //!   and Richardson extrapolation of refinement studies (P5-AI-05).
@@ -42,6 +43,8 @@
 //!   driven, backward Euler; V20-FEM-02).
 //! - [`thermal_transient`]: transient F6 (backward Euler / Crank–Nicolson, planar and
 //!   axisymmetric) and F5 → F6 with window-averaged losses (V20-FEM-02).
+//! - [`bh`]: monotone B-H curves of non-linear magnetic materials; [`nonlinear`]: F2 with
+//!   B-H curves (damped Newton), flux linkage and L(I) tables (V20-FEM-01).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
@@ -49,6 +52,7 @@
 
 pub mod axisymmetric;
 pub mod axisymmetric_transient;
+pub mod bh;
 pub mod constants;
 pub mod current_flow;
 pub mod custom;
@@ -61,6 +65,7 @@ pub mod geometry;
 pub mod gmsh;
 pub mod magnetostatics;
 pub mod mesh;
+pub mod nonlinear;
 pub mod observe;
 pub mod poisson;
 pub mod sparse;

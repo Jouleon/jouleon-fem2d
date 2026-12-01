@@ -19,7 +19,7 @@ use crate::fe::{barycentric_point, P1Element, TRI_QUAD_DEG4};
 use crate::geometry::Point2;
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Tracker};
-use crate::sparse::{solve_cg_tracked, CgOptions, CsrMatrix};
+use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, Preconditioner, RealPrecond};
 
 /// Assembles the global P1 stiffness matrix of −∇·(k∇u) with the constant coefficient
 /// `coeff[t]` on triangle t (unit of the coefficient, e.g. F/m for ε). Size: number of vertices.
@@ -107,6 +107,18 @@ pub(crate) fn solve_dirichlet_tracked(
     options: &CgOptions,
     tracker: &mut Tracker<'_>,
 ) -> Result<Vec<f64>> {
+    Ok(solve_dirichlet_counted(k, b, fixed, values, options, tracker)?.0)
+}
+
+/// As [`solve_dirichlet_tracked`], also returning the PCG iterations (count).
+pub(crate) fn solve_dirichlet_counted(
+    k: &CsrMatrix,
+    b: &[f64],
+    fixed: &[usize],
+    values: &[f64],
+    options: &CgOptions,
+    tracker: &mut Tracker<'_>,
+) -> Result<(Vec<f64>, usize)> {
     let n = k.size();
     if b.len() != n || fixed.len() != values.len() {
         return Err(Error::InvalidParameter(format!(
@@ -157,14 +169,17 @@ pub(crate) fn solve_dirichlet_tracked(
         }
         rhs.push(r);
     }
+    let mut iterations = 0;
     if !free.is_empty() {
         let kf = CsrMatrix::from_triplets(free.len(), triplets)?;
-        let uf = solve_cg_tracked(&kf, &rhs, options, tracker)?;
+        let pre = RealPrecond::new(&kf, Preconditioner::Ic0)?;
+        let sol = pcg_tracked(&kf, &rhs, options, &pre, tracker)?;
+        iterations = sol.iterations;
         for (fi, &i) in free.iter().enumerate() {
-            u[i] = uf[fi];
+            u[i] = sol.x[fi];
         }
     }
-    Ok(u)
+    Ok((u, iterations))
 }
 
 /// Error norms of a P1 solution `u_h` (nodal values) against an exact solution:
