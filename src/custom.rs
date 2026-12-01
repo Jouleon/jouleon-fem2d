@@ -150,6 +150,10 @@ pub struct CustomMaterial {
     /// (module docs). Default: none (linear with μ_r).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bh_curve: Option<BhCurve>,
+    /// Volumetric heat capacity ρ·c in J/(m³·K) (finite, > 0), for transient heat conduction
+    /// ([`BuiltModel::rho_c_table`]); e.g. copper 3.45e6. No default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rho_c: Option<f64>,
 }
 
 /// A named shape with an optional material (`None`: void, not meshed).
@@ -657,6 +661,7 @@ impl CustomModel {
                 ("mu_r", m.mu_r),
                 ("eps_r", m.eps_r),
                 ("lambda (W/(m·K))", m.lambda),
+                ("rho_c (J/(m³·K))", m.rho_c),
             ] {
                 if let Some(v) = v {
                     if !(v > 0.0 && v.is_finite()) {
@@ -1566,6 +1571,48 @@ impl BuiltModel {
     /// temperature below −273.15 °C.
     pub fn thermal(&self) -> Result<CustomThermal> {
         self.require_planar("F6 heat conduction")?;
+        self.thermal_data()
+    }
+
+    /// The heat-conduction (F6) data of an axisymmetric model (x = r, y = z), as
+    /// [`BuiltModel::thermal`] for a planar one; solve it with
+    /// [`crate::thermal::solve_thermal_axisymmetric`] (heat flows in W of the whole body).
+    ///
+    /// Errors ([`Error::InvalidParameter`]): planar model, and the errors of
+    /// [`BuiltModel::thermal`] other than the axisymmetric one.
+    pub fn thermal_axisymmetric(&self) -> Result<CustomThermal> {
+        if let ModelKind::Planar { .. } = self.geometry.kind {
+            return invalid("axisymmetric F6 heat conduction needs an axisymmetric model".into());
+        }
+        self.thermal_data()
+    }
+
+    /// The volumetric heat capacity ρ·c in J/(m³·K) per meshed material (transient F6,
+    /// [`crate::thermal_transient::TransientThermalProblem::rho_c`]), in the order of
+    /// [`BuiltModel::material_table`].
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a meshed material without `rho_c`.
+    pub fn rho_c_table(&self) -> Result<Vec<(MaterialId, f64)>> {
+        let mut used: Vec<MaterialId> = self.geometry.regions.iter().map(|r| r.material).collect();
+        used.sort_unstable();
+        used.dedup();
+        used.into_iter()
+            .map(|id| {
+                let m = &self.model.materials[id.0 as usize];
+                let c = m.rho_c.ok_or_else(|| {
+                    Error::InvalidParameter(format!(
+                        "material '{}' has no heat capacity rho_c (J/(m³·K)); transient heat \
+                         conduction needs it for every meshed material",
+                        m.name
+                    ))
+                })?;
+                Ok((id, c))
+            })
+            .collect()
+    }
+
+    /// λ, q and the thermal boundary conditions (any model kind), see [`BuiltModel::thermal`].
+    fn thermal_data(&self) -> Result<CustomThermal> {
         let lambda = self.material_table(MaterialProperty::Lambda)?;
         let q = self.material_table(MaterialProperty::HeatSource)?;
         let bcs = &self.model.boundary_conditions;
@@ -1769,6 +1816,51 @@ mod tests {
         assert!(json.contains("\"alpha\":0.004"));
         m.materials[0].alpha = Some(f64::INFINITY);
         assert!(format!("{:?}", m.build().unwrap_err()).contains("alpha"));
+    }
+
+    #[test]
+    fn axisymmetric_hollow_cylinder_matches_the_log_profile() {
+        // Wall r_i = 10 mm … r_o = 30 mm, height H = 10 mm, λ = 50 W/(m·K), T_i = 100 °C,
+        // T_o = 20 °C, insulated end faces: T(r) = T_i + (T_o − T_i)·ln(r/r_i)/ln(r_o/r_i),
+        // Q = 2π·λ·H·(T_i − T_o)/ln(r_o/r_i) (Incropera, 6th ed., §3.3.1).
+        let json = serde_json::json!({
+            "version": 1,
+            "model_kind": { "kind": "axisymmetric" },
+            "materials": [ { "name": "steel", "lambda": 50.0, "rho_c": 3.6e6 } ],
+            "shapes": [ { "name": "wall", "material": "steel", "type": "rectangle",
+                          "x0": 0.01, "y0": 0.0, "x1": 0.03, "y1": 0.01 } ],
+            "boundary_conditions": [
+                { "name": "inner", "on": { "segment": { "from": [0.01, 0.0], "to": [0.01, 0.01] } },
+                  "condition": { "type": "fixed_temperature", "t": 100.0 } },
+                { "name": "outer", "on": { "segment": { "from": [0.03, 0.0], "to": [0.03, 0.01] } },
+                  "condition": { "type": "fixed_temperature", "t": 20.0 } }
+            ],
+            "mesh": { "max_element_size": 0.001 }
+        });
+        let m: CustomModel = serde_json::from_value(json).unwrap();
+        let built = m.build().unwrap();
+        assert!(format!("{:?}", built.thermal().unwrap_err()).contains("planar"));
+        let th = built.thermal_axisymmetric().unwrap();
+        let s =
+            crate::thermal::solve_thermal_axisymmetric(&th.problem(built.mesh(), None)).unwrap();
+        let ln = 3.0_f64.ln();
+        let t_mid = s
+            .temperature_at(built.mesh(), Point2::new((0.01_f64 * 0.03).sqrt(), 0.005))
+            .unwrap();
+        assert!((t_mid - 60.0).abs() < 0.2, "T(√(r_i·r_o)) = {t_mid}");
+        let q = 2.0 * PI * 50.0 * 0.01 * 80.0 / ln;
+        let q_in = s.boundary_heat_w_per_m[0];
+        assert!((q_in.abs() / q - 1.0).abs() < 0.01, "Q = {q_in}, {q}");
+        assert_eq!(built.rho_c_table().unwrap()[0].1, 3.6e6);
+        // A planar model has no axisymmetric data; a material without rho_c no heat capacity.
+        let planar = rod(&[("s", BoundaryKind::FixedTemperature { t: 0.0 })])
+            .build()
+            .unwrap();
+        assert!(planar.thermal_axisymmetric().is_err());
+        assert!(format!("{:?}", planar.rho_c_table().unwrap_err()).contains("rho_c"));
+        let mut bad = m.clone();
+        bad.materials[0].rho_c = Some(-1.0);
+        assert!(format!("{:?}", bad.build().unwrap_err()).contains("rho_c"));
     }
 
     #[test]

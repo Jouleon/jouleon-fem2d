@@ -62,6 +62,7 @@ fn mat(name: &str) -> CustomMaterial {
         q: None,
         alpha: None,
         bh_curve: None,
+        rho_c: None,
     }
 }
 
