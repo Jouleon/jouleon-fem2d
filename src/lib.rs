@@ -27,6 +27,16 @@
 //! - [`field_map`]: per-triangle field maps for display (|J|, loss density, |B|, A_z, |E|, φ),
 //!   nodal potentials with iso-lines (flux lines of A_z) and decimation that always meets the
 //!   display cap (un-refinement, then edge collapse; P5-FEM-09, BETA-FEM-01).
+//! - [`transient`]: F5 transient magnetodynamics (backward Euler) with solid, stranded and
+//!   floating conductors as a field-circuit device of the core MNA solver (V12-FEM-02).
+//! - [`custom`]: free geometry input, a serializable (JSON) model of named shapes, materials,
+//!   boundary conditions, conductors and electrodes, built into geometry, mesh and the F2, F3
+//!   and F4 problems (V12-FEM-03).
+//! - [`gmsh`]: import of Gmsh `.msh` ASCII files (v4.1 and v2.2, file text only) into a
+//!   [`Mesh`] with physical groups as regions (V12-FEM-03).
+//! - [`thermal`]: F6 planar steady-state heat conduction (fixed temperature, convection,
+//!   adiabatic), heat flow per boundary, F3 → F6 coupling and the electro-thermal σ(T) fixed
+//!   point (V12-FEM-01).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
@@ -35,18 +45,22 @@
 pub mod axisymmetric;
 pub mod constants;
 pub mod current_flow;
+pub mod custom;
 pub(crate) mod decimate;
 pub mod eddy;
 pub mod electrostatics;
 pub mod fe;
 pub mod field_map;
 pub mod geometry;
+pub mod gmsh;
 pub mod magnetostatics;
 pub mod mesh;
 pub mod observe;
 pub mod poisson;
 pub mod sparse;
 pub mod templates;
+pub mod thermal;
+pub mod transient;
 pub mod verification;
 
 pub use field_map::{FieldMap, FieldMaps, FieldQuantity, IsoLine, NodalField};
