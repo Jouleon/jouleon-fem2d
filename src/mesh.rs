@@ -31,7 +31,9 @@ pub struct MeshOptions {
     /// only as fine as the geometry and the angle limit require).
     pub max_area: Option<f64>,
     /// Upper bound for the number of Steiner points the refinement may insert. Reaching it is
-    /// an error ([`Error::NoConvergence`]), so a mesh is never returned half refined.
+    /// an error ([`Error::NoConvergence`]), so a mesh is never returned half refined. The
+    /// input polygons may have at most twice as many vertices, summed over all rings
+    /// ([`mesh_geometry`] checks this before meshing).
     pub max_steiner_points: usize,
 }
 
@@ -493,7 +495,9 @@ fn check_circles(circles: &[(Point2, f64)]) -> Result<()> {
 ///
 /// Errors ([`Error::InvalidParameter`]): invalid geometry (see [`Geometry::validate`]),
 /// crossing polygon edges (self-intersection or overlapping regions), a part of the plane
-/// claimed by two regions, invalid options. [`Error::NoConvergence`] when the refinement
+/// claimed by two regions, invalid options, more than `2 · max_steiner_points` polygon
+/// vertices summed over all rings (a ring shared by two regions counts twice), checked before
+/// anything is inserted. [`Error::NoConvergence`] when the refinement
 /// needs more than `max_steiner_points` Steiner points.
 pub fn mesh_geometry(geometry: &Geometry, options: &MeshOptions) -> Result<Mesh> {
     geometry.validate()?;
@@ -520,10 +524,12 @@ pub fn mesh_geometry(geometry: &Geometry, options: &MeshOptions) -> Result<Mesh>
         .flat_map(|r| r.rings())
         .map(|ring| ring.vertices().len())
         .sum();
-    if n_input > options.max_steiner_points {
+    // A ring between two regions is the outer boundary of one and a hole of the other, so it
+    // is counted twice here: compare with twice the budget.
+    if n_input > 2 * options.max_steiner_points {
         return Err(Error::InvalidParameter(format!(
-            "geometry has {n_input} boundary vertices, more than the mesh limit of {} points; \
-             use a coarser fineness or less extreme sizes",
+            "geometry has {n_input} polygon vertices (shared rings counted twice), more than \
+             twice the mesh limit of {} points; use a coarser fineness or less extreme sizes",
             options.max_steiner_points
         )));
     }

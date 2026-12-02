@@ -326,7 +326,6 @@ pub fn coaxial_coils(coils: &[CoaxialCoil], fineness: f64) -> Result<Axisymmetri
              {MAX_TRIANGLES}); use a smaller fineness or less disparate coil sizes"
         )));
     }
-    super::scale_ratio(r_trunc, h0, "coaxial_coils domain size / coil grid spacing")?;
     let rs = graded_lines(
         0.0,
         r_trunc,
