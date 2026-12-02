@@ -313,6 +313,19 @@ pub fn coaxial_coils(coils: &[CoaxialCoil], fineness: f64) -> Result<Axisymmetri
         })
         .fold(0.0, f64::max);
     let r_trunc = R_OVER_D * d;
+    // Grid lines inside the coils (uniform at h0) and the graded lines outside must fit the
+    // mesh limit before they are generated: an extreme coil aspect ratio would otherwise
+    // allocate without bound.
+    let uniform: f64 = coils
+        .iter()
+        .map(|c| (c.r_max - c.r_min) / h0 + (c.z_max - c.z_min) / h0)
+        .sum();
+    if !(uniform.is_finite() && uniform <= MAX_TRIANGLES as f64) {
+        return Err(Error::InvalidParameter(format!(
+            "coaxial_coils needs about {uniform:.3e} grid lines inside the coils (limit \
+             {MAX_TRIANGLES}); use a smaller fineness or less disparate coil sizes"
+        )));
+    }
     let rs = graded_lines(
         0.0,
         r_trunc,

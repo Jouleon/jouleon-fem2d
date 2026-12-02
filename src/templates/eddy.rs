@@ -21,7 +21,7 @@
 use jouleon_core::{Error, Result};
 use num_complex::Complex64;
 
-use super::{circle_segments, mesh_options, positive};
+use super::{circle_segments, mesh_options, point_count, positive, scale_ratio};
 use crate::eddy::{
     eddy_field_map, eddy_vector_potential, skin_depth, solve_eddy_current,
     solve_eddy_current_tracked, DirichletBoundary, EddyConductor, EddyCurrentProblem,
@@ -166,11 +166,11 @@ impl EddyCurrentModel {
                 let h_c = (ro - ri).min(ri) / (8.0 * fin);
                 let c = Point2::new(0.0, 0.0);
                 let hs = h_s(h_c);
-                let radii = rings(ri, ro, hs, h_c, true);
+                let radii = rings(ri, ro, hs, h_c, true)?;
                 let mut regions = Vec::new();
                 let mut cond = Vec::new();
-                let n_outer = surface_segments(ro, hs, n_circle);
-                let n_inner = surface_segments(ri, hs, n_circle).min(n_outer);
+                let n_outer = surface_segments(ro, hs, n_circle)?;
+                let n_inner = surface_segments(ri, hs, n_circle)?.min(n_outer);
                 let mut prev = Polygon::circle(c, ro, n_outer)?;
                 let outer = prev.clone();
                 let mut id = 0u32;
@@ -208,13 +208,13 @@ impl EddyCurrentModel {
                 let hs = h_s(h_c);
                 // Lines y_k from the top (y = h, slot opening) down to the bottom.
                 let mut lines = vec![(h, hs)];
-                lines.extend(rings(0.0, h, hs, h_c, false));
+                lines.extend(rings(0.0, h, hs, h_c, false)?);
                 lines.push((0.0, lines.last().map_or(h_c, |l| l.1)));
-                let pts = |y: f64, s: f64| -> Vec<Point2> {
-                    let n = ((w / s).ceil() as usize).max(1);
-                    (0..=n)
+                let pts = |y: f64, s: f64| -> Result<Vec<Point2>> {
+                    let n = point_count(w / s, "a slot grid line")?;
+                    Ok((0..=n)
                         .map(|i| Point2::new(w * i as f64 / n as f64, y))
-                        .collect()
+                        .collect())
                 };
                 let mut regions = Vec::new();
                 let mut cond = Vec::new();
@@ -226,8 +226,8 @@ impl EddyCurrentModel {
                     } else {
                         s_hi.min(lines[k - 1].1)
                     };
-                    let mut v = pts(y_lo, s_lo.min(s_hi));
-                    v.extend(pts(y_hi, s_top).into_iter().rev());
+                    let mut v = pts(y_lo, s_lo.min(s_hi))?;
+                    v.extend(pts(y_hi, s_top)?.into_iter().rev());
                     regions.push(Region::new(RegionId(k as u32), COPPER, Polygon::new(v)?));
                     cond.push(RegionId(k as u32));
                 }
@@ -330,7 +330,7 @@ impl EddyCurrentModel {
                     let hi = lo + d;
                     // Lines from the top surface down to the bottom surface, graded from both.
                     let mut ys = vec![hi];
-                    ys.extend(rings(lo, hi, hs, h_c, true).into_iter().map(|r| r.0));
+                    ys.extend(rings(lo, hi, hs, h_c, true)?.into_iter().map(|r| r.0));
                     ys.push(lo);
                     let sp = line_spacings(&ys);
                     if let Some((y_b, s_b)) = below {
@@ -379,7 +379,7 @@ impl EddyCurrentModel {
                 // Depths of the inner rectangles below the surface, graded from it.
                 let mut depths = vec![0.0];
                 depths.extend(
-                    rings(0.0, half, hs, h_c, false)
+                    rings(0.0, half, hs, h_c, false)?
                         .into_iter()
                         .map(|r| half - r.0),
                 );
@@ -697,18 +697,18 @@ fn line_spacings(ys: &[f64]) -> Vec<f64> {
 }
 
 /// Points on the line y from x = 0 to x = w (m) with spacing at most `s` (m).
-fn line_points(y: f64, s: f64, w: f64) -> Vec<Point2> {
-    let n = ((w / s).ceil() as usize).max(1);
-    (0..=n)
+fn line_points(y: f64, s: f64, w: f64) -> Result<Vec<Point2>> {
+    let n = point_count(w / s, "a grid line")?;
+    Ok((0..=n)
         .map(|i| Point2::new(w * i as f64 / n as f64, y))
-        .collect()
+        .collect())
 }
 
 /// Strip 0 ≤ x ≤ w between the lines y_lo and y_hi (m) with the point spacings s_lo, s_hi
 /// (m) on them.
 fn strip(y_lo: f64, s_lo: f64, y_hi: f64, s_hi: f64, w: f64) -> Result<Polygon> {
-    let mut v = line_points(y_lo, s_lo, w);
-    v.extend(line_points(y_hi, s_hi, w).into_iter().rev());
+    let mut v = line_points(y_lo, s_lo, w)?;
+    v.extend(line_points(y_hi, s_hi, w)?.into_iter().rev());
     Polygon::new(v)
 }
 
@@ -724,7 +724,7 @@ fn rectangle_points(hx: f64, hy: f64, s: f64) -> Result<Polygon> {
     for k in 0..4 {
         let (a, b) = (corners[k], corners[(k + 1) % 4]);
         let len = (b.x - a.x).hypot(b.y - a.y);
-        let n = ((len / s).ceil() as usize).max(1);
+        let n = point_count(len / s, "a rectangle edge")?;
         for i in 0..n {
             let t = i as f64 / n as f64;
             v.push(Point2::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)));
@@ -738,9 +738,12 @@ pub const TWO_WIRE_DOMAIN: f64 = 40.0;
 
 /// Segments of a conductor surface circle of radius `r` (m): the template default `n_circle`
 /// or more, so that the circumferential spacing is at most 1.5·h_s.
-fn surface_segments(r: f64, h_s: f64, n_circle: usize) -> usize {
-    let n = (2.0 * std::f64::consts::PI * r / (1.5 * h_s)).ceil() as usize;
-    n.max(n_circle)
+fn surface_segments(r: f64, h_s: f64, n_circle: usize) -> Result<usize> {
+    let n = point_count(
+        2.0 * std::f64::consts::PI * r / (1.5 * h_s),
+        "a conductor surface",
+    )?;
+    Ok(n.max(n_circle))
 }
 
 /// Segments of an inner ring of radius `r` (m) with local spacing `s` (m), at least 8 and at
@@ -754,7 +757,10 @@ fn ring_segments(r: f64, s: f64, n_max: usize) -> usize {
 /// (position, spacing to the previous ring) pairs. The spacing starts at `h_s` at `hi` and
 /// grows by [`GROWTH`] per layer up to `h_c`; with `grade_lo` it also shrinks towards `lo`
 /// (graded from both surfaces). The last gap to `lo` is between 0.5 and 1.5 spacings.
-fn rings(lo: f64, hi: f64, h_s: f64, h_c: f64, grade_lo: bool) -> Vec<(f64, f64)> {
+fn rings(lo: f64, hi: f64, h_s: f64, h_c: f64, grade_lo: bool) -> Result<Vec<(f64, f64)>> {
+    scale_ratio(h_c, h_s, "conductor spacing h_c / skin-layer spacing h_s")?;
+    // Uniform part: about (hi - lo)/h_c rings; graded part: a few dozen per decade.
+    point_count((hi - lo) / h_c, "the rings through a conductor")?;
     let spacing = |x: f64| -> f64 {
         let mut s = h_s + (GROWTH - 1.0) * (hi - x);
         if grade_lo {
@@ -773,7 +779,7 @@ fn rings(lo: f64, hi: f64, h_s: f64, h_c: f64, grade_lo: bool) -> Vec<(f64, f64)
         out.push((next, s));
         x = next;
     }
-    out
+    Ok(out)
 }
 
 /// Segments of the air rings at fineness 1: radial and circumferential spacing ≈ 2π·r/n,
@@ -793,6 +799,7 @@ fn air_rings(
 ) -> Result<(Vec<Region>, Polygon)> {
     let n_air = (AIR_RING_SEGMENTS * fineness).round().max(16.0) as usize;
     let q = 1.0 + 2.0 * std::f64::consts::PI / n_air as f64;
+    scale_ratio(r_max, r_in, "outer domain radius / conductor radius")?;
     let mut regions = Vec::new();
     let mut prev = inner;
     let mut r = r_in * q;
@@ -835,12 +842,12 @@ fn graded_disk(
     h_c: f64,
     n_circle: usize,
 ) -> Result<(Vec<Region>, Vec<RegionId>, Polygon)> {
-    let n0 = surface_segments(a, h_s, n_circle);
+    let n0 = surface_segments(a, h_s, n_circle)?;
     let outer = Polygon::circle(c, a, n0)?;
     let mut prev = outer.clone();
     let mut regions = Vec::new();
     let mut cond = Vec::new();
-    for (r, s) in rings(0.0, a, h_s, h_c, false) {
+    for (r, s) in rings(0.0, a, h_s, h_c, false)? {
         let ring = Polygon::circle(c, r, ring_segments(r, s, n0))?;
         let id = RegionId(ids.next().unwrap_or(0));
         regions.push(Region::new(id, COPPER, prev).with_hole(ring.clone()));
