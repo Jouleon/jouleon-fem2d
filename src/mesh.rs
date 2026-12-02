@@ -511,6 +511,23 @@ pub fn mesh_geometry(geometry: &Geometry, options: &MeshOptions) -> Result<Mesh>
         }
     }
 
+    // Input vertices are checked against the same budget as the Steiner points before any is
+    // inserted: a template asked for an extreme ratio of sizes (e.g. a skin depth of 1e-300 m)
+    // would otherwise allocate without bound and abort the process.
+    let n_input: usize = geometry
+        .regions
+        .iter()
+        .flat_map(|r| r.rings())
+        .map(|ring| ring.vertices().len())
+        .sum();
+    if n_input > options.max_steiner_points {
+        return Err(Error::InvalidParameter(format!(
+            "geometry has {n_input} boundary vertices, more than the mesh limit of {} points; \
+             use a coarser fineness or less extreme sizes",
+            options.max_steiner_points
+        )));
+    }
+
     let mut cdt = Cdt::new();
     for region in &geometry.regions {
         for ring in region.rings() {

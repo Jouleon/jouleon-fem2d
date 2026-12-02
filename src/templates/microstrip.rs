@@ -29,7 +29,7 @@
 
 use jouleon_core::{Error, Result};
 
-use super::{circle_segments, positive, MAX_STEINER_POINTS};
+use super::{circle_segments, point_count, positive, MAX_STEINER_POINTS};
 use crate::constants::EPSILON_0;
 use crate::field_map::{electrostatic_field_map, FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
@@ -211,6 +211,9 @@ fn build(
     let s0 = a.min(h) / (128.0 * fineness);
     let q = 1.2;
     let cap = (radii[0] * dt).min(0.25 * a.min(h) / fineness);
+    // The uniform part of the interface has about x_cross[0]/cap points: check it before the
+    // loops below run (an extreme width/height ratio would otherwise allocate without bound).
+    point_count(x_cross[0] / cap, "the microstrip substrate interface")?;
     let mut xs = vec![a];
     let (mut x, mut d) = (a, s0);
     while x - d > 0.5 * d {
@@ -226,7 +229,10 @@ fn build(
     }
     for k in 1..radii.len() {
         let d = radii[k - 1] * dt;
-        let m = ((x_cross[k] - x_cross[k - 1]) / d).round().max(1.0) as usize;
+        let m = point_count(
+            ((x_cross[k] - x_cross[k - 1]) / d).round(),
+            "a microstrip interface segment",
+        )?;
         for i in 0..=m {
             xs.push(x_cross[k - 1] + (x_cross[k] - x_cross[k - 1]) * i as f64 / m as f64);
         }

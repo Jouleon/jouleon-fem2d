@@ -72,6 +72,39 @@ pub(crate) fn circle_segments(fineness: f64) -> Result<usize> {
 /// solve with the Jacobi-PCG solver); about 40 times the default coax mesh.
 pub(crate) const MAX_STEINER_POINTS: usize = 400_000;
 
+/// Number of points `x` (count, rounded up) of a boundary line or ring, checked against
+/// [`MAX_STEINER_POINTS`]. A count that is not finite or above the limit is an
+/// [`Error::InvalidParameter`] naming `what`, so an extreme ratio of sizes is a clear error
+/// before anything is allocated (instead of an allocation that aborts the process).
+pub(crate) fn point_count(x: f64, what: &str) -> Result<usize> {
+    let n = x.ceil();
+    if !(n.is_finite() && n <= MAX_STEINER_POINTS as f64) {
+        return Err(Error::InvalidParameter(format!(
+            "{what} needs {x:.3e} points, more than the mesh limit of {MAX_STEINER_POINTS}; \
+             the sizes (or the skin depth) differ by too many orders of magnitude"
+        )));
+    }
+    Ok((n as usize).max(1))
+}
+
+/// Largest ratio between the largest and the smallest mesh spacing a template accepts
+/// (dimensionless). Graded meshes need only a few dozen layers per decade, so 1e6 keeps
+/// every real model (it allows e.g. a 1 GHz skin depth on a 10 mm conductor) and stops
+/// requests whose layer count would exhaust the memory.
+pub(crate) const MAX_SCALE_RATIO: f64 = 1e6;
+
+/// Checks `large / small <= MAX_SCALE_RATIO` (both in m); `what` names the two sizes.
+pub(crate) fn scale_ratio(large: f64, small: f64, what: &str) -> Result<()> {
+    let r = large / small;
+    if !(r.is_finite() && r <= MAX_SCALE_RATIO) {
+        return Err(Error::InvalidParameter(format!(
+            "{what}: ratio {r:.3e} is above the limit {MAX_SCALE_RATIO:e}; the model cannot be \
+             meshed (reduce the frequency or use less extreme dimensions)"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn mesh_options(h: f64) -> MeshOptions {
     MeshOptions {
         max_area: Some(3f64.sqrt() / 4.0 * h * h),
