@@ -99,6 +99,33 @@ pub struct GmshImport {
 }
 
 impl GmshImport {
+    /// Prepares the mesh for an axisymmetric solve (x = r, y = z): vertices with
+    /// |x| ≤ 1e-9·(extent of the mesh) are put on the axis x = 0 (CAD round-off), any other
+    /// x < 0 is an error. Only coordinates change, no topology.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a vertex left of the axis.
+    pub fn snap_to_axis(&mut self) -> Result<()> {
+        let v = &mut self.mesh.vertices;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in v.iter() {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+        let tol = 1e-9 * (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        for (k, p) in v.iter_mut().enumerate() {
+            if p.x.abs() <= tol {
+                p.x = 0.0;
+            } else if p.x < 0.0 {
+                return invalid(format!(
+                    "node {k} at r = {} m lies left of the axis; an axisymmetric mesh needs \
+                     x = r >= 0",
+                    p.x
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Region id of the 2D physical group named `name`.
     pub fn region_id(&self, name: &str) -> Option<RegionId> {
         self.regions
@@ -637,6 +664,18 @@ fn build(raw: Raw, version: GmshVersion, scale: f64) -> Result<GmshImport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_to_axis_moves_round_off_and_rejects_negative_r() {
+        let msh = "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n3\n1 -1e-15 0 0\n2 1 0 0\n\
+                   3 0 1 0\n$EndNodes\n$Elements\n1\n1 2 2 7 1 1 2 3\n$EndElements\n";
+        let mut imp = parse_msh(msh, 1.0).unwrap();
+        imp.snap_to_axis().unwrap();
+        assert_eq!(imp.mesh.vertices[0].x, 0.0);
+        assert_eq!(imp.mesh.vertices[1].x, 1.0);
+        let mut bad = parse_msh(&msh.replace("-1e-15", "-0.1"), 1.0).unwrap();
+        assert!(format!("{:?}", bad.snap_to_axis().unwrap_err()).contains("axis"));
+    }
 
     #[test]
     fn rejects_binary_and_unknown_versions() {

@@ -62,6 +62,12 @@ pub enum FieldQuantity {
     /// Temperature T in °C (heat conduction F6, [`crate::thermal`]); a nodal quantity whose
     /// contours are isotherms.
     Temperature,
+    /// Heat flux density magnitude |q| = |λ·∇T| in W/m² (F6,
+    /// [`crate::thermal::heat_flux_field_map`]), constant per P1 triangle.
+    HeatFluxDensity,
+    /// Magnetic flux Φ = 2π·r·A_φ in Wb through the circle of radius r at height z
+    /// (axisymmetric magnetics, [`crate::axisymmetric`]); its contours are flux lines.
+    MagneticFlux,
 }
 
 impl FieldQuantity {
@@ -75,6 +81,8 @@ impl FieldQuantity {
             Self::ElectricField => "V/m",
             Self::Potential => "V",
             Self::Temperature => "°C",
+            Self::HeatFluxDensity => "W/m^2",
+            Self::MagneticFlux => "Wb",
         }
     }
 
@@ -88,6 +96,8 @@ impl FieldQuantity {
             Self::ElectricField => "|E|",
             Self::Potential => "phi",
             Self::Temperature => "T",
+            Self::HeatFluxDensity => "|q|",
+            Self::MagneticFlux => "Phi",
         }
     }
 }
@@ -338,7 +348,8 @@ pub struct IsoLine {
 }
 
 impl NodalField {
-    /// Field of the per-vertex `values` (unit of `quantity`, a potential) on `mesh`;
+    /// Field of the per-vertex `values` (unit of `quantity`, a potential; the axisymmetric
+    /// flux Φ = 2π·r·A_φ counts as one, its contours are flux lines) on `mesh`;
     /// `refinement_levels` as in [`FieldMap::new`].
     ///
     /// Errors ([`Error::InvalidParameter`]): a quantity that is not a potential, `values` not
@@ -351,11 +362,14 @@ impl NodalField {
     ) -> Result<Self> {
         if !matches!(
             quantity,
-            FieldQuantity::VectorPotential | FieldQuantity::Potential | FieldQuantity::Temperature
+            FieldQuantity::VectorPotential
+                | FieldQuantity::Potential
+                | FieldQuantity::Temperature
+                | FieldQuantity::MagneticFlux
         ) {
             return Err(Error::InvalidParameter(format!(
-                "nodal fields are potentials (VectorPotential, Potential or Temperature), got \
-                 {quantity:?}"
+                "nodal fields are potentials (VectorPotential, Potential, Temperature or \
+                 MagneticFlux), got {quantity:?}"
             )));
         }
         if mesh.triangles.is_empty() || u32::try_from(mesh.vertices.len()).is_err() {

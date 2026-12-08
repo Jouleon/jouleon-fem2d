@@ -27,11 +27,14 @@
 
 use jouleon_core::{Error, Result};
 
+use crate::axisymmetric::{
+    axis_and_dirichlet, coil_load as axi_coil_load, psi_elements, AxisymmetricProblem,
+};
 use crate::bh::BhCurve;
 use crate::constants::MU_0;
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
-use crate::magnetostatics::{coil_load, material_value, MagnetostaticProblem};
+use crate::magnetostatics::{coil_load, material_value, Coil, MagnetostaticProblem};
 use crate::mesh::Mesh;
 use crate::observe::unobserved;
 use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, Preconditioner, RealPrecond};
@@ -112,6 +115,19 @@ pub struct NonlinearMagnetostaticProblem<'a> {
     pub bh: &'a [(MaterialId, BhCurve)],
 }
 
+/// Non-linear axisymmetric magnetostatic problem (r–z, ψ = r·A_φ, see
+/// [`crate::axisymmetric`]): the linear problem plus B-H curves per material. The element
+/// law uses the energy mean B̄ of |B| over each triangle (module docs of
+/// [`crate::axisymmetric`]), so the tangent is the exact Hessian of the discrete energy.
+#[derive(Debug, Clone, Copy)]
+pub struct AxisymmetricNonlinearProblem<'a> {
+    /// Mesh (x = r ≥ 0), μ_r of the linear materials, coils and Dirichlet regions; the axis
+    /// is always ψ = 0.
+    pub linear: AxisymmetricProblem<'a>,
+    /// B-H curve per non-linear material (at most one per material).
+    pub bh: &'a [(MaterialId, BhCurve)],
+}
+
 /// Options of the Newton solver.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NewtonOptions {
@@ -133,14 +149,17 @@ impl Default for NewtonOptions {
 /// Result of [`solve_nonlinear`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NonlinearSolution {
-    /// Vector potential A_z per mesh vertex, Wb/m.
+    /// Vector potential A_z per mesh vertex, Wb/m. Axisymmetric problems
+    /// ([`solve_nonlinear_axisymmetric`]): the flux function ψ = r·A_φ, Wb/rad.
     pub a_wb_per_m: Vec<f64>,
-    /// Flux linkage per unit length Ψ'_i of every coil, Wb/m.
+    /// Flux linkage per unit length Ψ'_i of every coil, Wb/m (axisymmetric: Ψ_i of the
+    /// whole body, Wb).
     pub flux_linkage_wb_per_m: Vec<f64>,
     /// Differential inductance matrix L'_diff,ij = ∂Ψ'_i/∂I_j at the solution, H/m
-    /// (symmetric positive definite).
+    /// (symmetric positive definite; axisymmetric: whole body, H).
     pub l_differential_h_per_m: Vec<Vec<f64>>,
-    /// Stored magnetic energy per unit length W' = ∫w(B) dA, J/m.
+    /// Stored magnetic energy per unit length W' = ∫w(B) dA, J/m (axisymmetric: whole body,
+    /// W = ∫w(B) dV in J).
     pub energy_j_per_m: f64,
     /// Newton iterations used (count; 0 when the start vector already satisfies the
     /// tolerance).
@@ -160,11 +179,12 @@ pub struct NonlinearSolution {
 pub struct InductancePoint {
     /// Coil current I in A (per turn).
     pub current_a: f64,
-    /// Flux linkage per unit length Ψ'(I), Wb/m.
+    /// Flux linkage per unit length Ψ'(I), Wb/m (axisymmetric
+    /// [`inductance_curve_axisymmetric`]: Ψ(I) of the whole body, Wb).
     pub flux_linkage_wb_per_m: f64,
-    /// Apparent inductance Ψ'/I in H/m (the differential value at I = 0).
+    /// Apparent inductance Ψ'/I in H/m (the differential value at I = 0; axisymmetric: H).
     pub l_apparent_h_per_m: f64,
-    /// Differential inductance dΨ'/dI in H/m.
+    /// Differential inductance dΨ'/dI in H/m (axisymmetric: H).
     pub l_differential_h_per_m: f64,
     /// [`NonlinearSolution::elements_beyond_table`] of this point (count).
     pub elements_beyond_table: usize,
@@ -232,14 +252,29 @@ struct Setup {
 
 fn setup(p: &NonlinearMagnetostaticProblem<'_>) -> Result<Setup> {
     let lin = &p.linear;
-    let mesh = lin.mesh;
-    if lin.coils.is_empty() {
+    setup_from(lin.mesh, lin.mu_r, lin.coils, lin.dirichlet, p.bh, false)
+}
+
+fn setup_axisymmetric(p: &AxisymmetricNonlinearProblem<'_>) -> Result<Setup> {
+    let lin = &p.linear;
+    setup_from(lin.mesh, lin.mu_r, lin.coils, lin.dirichlet, p.bh, true)
+}
+
+fn setup_from(
+    mesh: &Mesh,
+    mu_r: &[(MaterialId, f64)],
+    coils: &[Coil],
+    dirichlet: &[RegionId],
+    bh: &[(MaterialId, BhCurve)],
+    axi: bool,
+) -> Result<Setup> {
+    if coils.is_empty() {
         return Err(Error::InvalidParameter(
             "magnetostatics needs at least one coil".into(),
         ));
     }
     let mut used: Vec<RegionId> = Vec::new();
-    for (ci, coil) in lin.coils.iter().enumerate() {
+    for (ci, coil) in coils.iter().enumerate() {
         for part in &coil.parts {
             for r in &part.regions {
                 if used.contains(r) {
@@ -252,14 +287,24 @@ fn setup(p: &NonlinearMagnetostaticProblem<'_>) -> Result<Setup> {
             }
         }
     }
-    let (laws, curves) = laws(mesh, lin.mu_r, p.bh)?;
-    let elements = (0..mesh.triangles.len())
-        .map(|t| P1Element::of(mesh, t))
-        .collect::<Result<Vec<_>>>()?;
-    let fixed = mesh.region_boundary_vertices(lin.dirichlet);
+    let (laws, curves) = laws(mesh, mu_r, bh)?;
+    let psi = if axi { psi_elements(mesh)? } else { Vec::new() };
+    let elements = if axi {
+        psi.iter().map(|e| e.pseudo).collect()
+    } else {
+        (0..mesh.triangles.len())
+            .map(|t| P1Element::of(mesh, t))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let fixed = if axi {
+        axis_and_dirichlet(mesh, dirichlet)
+    } else {
+        mesh.region_boundary_vertices(dirichlet)
+    };
     if fixed.is_empty() {
         return Err(Error::InvalidParameter(
-            "no Dirichlet boundary (A = 0): the dirichlet regions have no domain-boundary edge"
+            "no Dirichlet boundary (A = 0): the dirichlet regions have no domain-boundary edge \
+             (axisymmetric: and no vertex lies on the axis)"
                 .into(),
         ));
     }
@@ -278,8 +323,12 @@ fn setup(p: &NonlinearMagnetostaticProblem<'_>) -> Result<Setup> {
     }
     let mut loads = Vec::new();
     let mut loads_full = Vec::new();
-    for (ci, coil) in lin.coils.iter().enumerate() {
-        let (g, _) = coil_load(mesh, coil, ci)?;
+    for (ci, coil) in coils.iter().enumerate() {
+        let (g, _) = if axi {
+            axi_coil_load(mesh, &psi, coil, ci)?
+        } else {
+            coil_load(mesh, coil, ci)?
+        };
         loads.push(free.iter().map(|&v| g[v]).collect());
         loads_full.push(g);
     }
@@ -468,19 +517,32 @@ pub fn solve_nonlinear(
     options: &NewtonOptions,
 ) -> Result<NonlinearSolution> {
     let s = setup(problem)?;
-    solve_with(problem, &s, currents, None, options)
+    solve_with(problem.linear.mesh, &s, currents, None, options)
+}
+
+/// [`solve_nonlinear`] for an axisymmetric problem. The result holds whole-body values:
+/// `flux_linkage_wb_per_m` in Wb, `l_differential_h_per_m` in H, `energy_j_per_m` in J, and
+/// `a_wb_per_m` holds the flux function ψ = r·A_φ per vertex in Wb/rad.
+///
+/// Errors: those of [`solve_nonlinear`], a vertex with r < 0.
+pub fn solve_nonlinear_axisymmetric(
+    problem: &AxisymmetricNonlinearProblem<'_>,
+    currents: &[f64],
+    options: &NewtonOptions,
+) -> Result<NonlinearSolution> {
+    let s = setup_axisymmetric(problem)?;
+    solve_with(problem.linear.mesh, &s, currents, None, options)
 }
 
 #[allow(clippy::needless_range_loop)]
 fn solve_with(
-    problem: &NonlinearMagnetostaticProblem<'_>,
+    mesh: &Mesh,
     s: &Setup,
     currents: &[f64],
     start: Option<Vec<f64>>,
     options: &NewtonOptions,
 ) -> Result<NonlinearSolution> {
     check_options(options)?;
-    let mesh = problem.linear.mesh;
     let nc = s.loads.len();
     if currents.len() != nc || currents.iter().any(|c| !c.is_finite()) {
         return Err(Error::InvalidParameter(format!(
@@ -541,6 +603,30 @@ pub fn inductance_curve(
     options: &NewtonOptions,
 ) -> Result<InductanceCurve> {
     let s = setup(problem)?;
+    curve_with(problem.linear.mesh, &s, coil, currents, options)
+}
+
+/// [`inductance_curve`] for an axisymmetric problem; flux linkages in Wb and inductances in H
+/// of the whole body (the `_per_m` fields, see [`solve_nonlinear_axisymmetric`]).
+///
+/// Errors: those of [`inductance_curve`], a vertex with r < 0.
+pub fn inductance_curve_axisymmetric(
+    problem: &AxisymmetricNonlinearProblem<'_>,
+    coil: usize,
+    currents: &[f64],
+    options: &NewtonOptions,
+) -> Result<InductanceCurve> {
+    let s = setup_axisymmetric(problem)?;
+    curve_with(problem.linear.mesh, &s, coil, currents, options)
+}
+
+fn curve_with(
+    mesh: &Mesh,
+    s: &Setup,
+    coil: usize,
+    currents: &[f64],
+    options: &NewtonOptions,
+) -> Result<InductanceCurve> {
     let nc = s.loads.len();
     if coil >= nc || currents.is_empty() || currents.iter().any(|c| !c.is_finite()) {
         return Err(Error::InvalidParameter(format!(
@@ -561,7 +647,7 @@ pub fn inductance_curve(
             Some((ip, a)) if *ip != 0.0 => Some(a.iter().map(|v| v * i / ip).collect::<Vec<f64>>()),
             _ => None,
         };
-        let sol = solve_with(problem, &s, &c, start, options)?;
+        let sol = solve_with(mesh, s, &c, start, options)?;
         out.newton_iterations += sol.newton_iterations;
         out.cg_iterations += sol.cg_iterations;
         let psi = sol.flux_linkage_wb_per_m[coil];

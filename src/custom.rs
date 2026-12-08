@@ -68,13 +68,13 @@ use crate::geometry::{
 };
 use crate::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
-use crate::nonlinear::NonlinearMagnetostaticProblem;
+use crate::nonlinear::{AxisymmetricNonlinearProblem, NonlinearMagnetostaticProblem};
 use crate::templates::{circle_segments, refine_uniform_on_circles, MAX_STEINER_POINTS};
 use crate::thermal::{
     BoundarySelection as ThermalSelection, ConductorMaterial, ThermalBoundary, ThermalCondition,
     ThermalProblem,
 };
-use crate::transient::{TransientProblem, Winding};
+use crate::transient::{AxiFieldProblem, TransientProblem, Winding};
 
 /// Version of the JSON layout of [`CustomModel`] that this crate reads and writes.
 pub const CUSTOM_MODEL_VERSION: u32 = 1;
@@ -1430,20 +1430,55 @@ impl BuiltModel {
         })
     }
 
-    /// The axisymmetric F2 problem (all coils; the axis is A_φ = 0 in addition).
+    /// Dirichlet regions of an axisymmetric magnetic problem: none when the model has no
+    /// Dirichlet condition (ψ = 0 on the axis only, natural boundary elsewhere), else
+    /// [`BuiltModel::dirichlet_regions`].
+    fn axisymmetric_dirichlet(&self) -> Result<&[RegionId]> {
+        let any = self
+            .model
+            .boundary_conditions
+            .iter()
+            .any(|b| matches!(b.condition, BoundaryKind::Dirichlet { .. }));
+        if any {
+            self.dirichlet_regions()
+        } else {
+            Ok(&[])
+        }
+    }
+
+    fn require_axisymmetric(&self, what: &str) -> Result<()> {
+        if matches!(self.geometry.kind, ModelKind::Axisymmetric) {
+            Ok(())
+        } else {
+            invalid(format!("{what} needs an axisymmetric model"))
+        }
+    }
+
+    /// The axisymmetric F2 problem (all coils). The axis is ψ = r·A_φ = 0; a model without
+    /// Dirichlet condition has a natural boundary everywhere else (since v2.9.0, e.g. a
+    /// closed magnetic core or a long solenoid cut by symmetry planes).
     ///
     /// Errors ([`Error::InvalidParameter`]): planar model, no conductor, the errors of
-    /// [`BuiltModel::dirichlet_regions`].
+    /// [`BuiltModel::dirichlet_regions`] when the model has Dirichlet conditions.
     pub fn axisymmetric_problem(&self) -> Result<AxisymmetricProblem<'_>> {
-        if !matches!(self.geometry.kind, ModelKind::Axisymmetric) {
-            return invalid("the axisymmetric problem needs an axisymmetric model".into());
-        }
+        self.require_axisymmetric("the axisymmetric problem")?;
         self.require_coils()?;
         Ok(AxisymmetricProblem {
             mesh: &self.mesh,
             mu_r: &self.mu_r,
             coils: &self.coils,
-            dirichlet: self.dirichlet_regions()?,
+            dirichlet: self.axisymmetric_dirichlet()?,
+        })
+    }
+
+    /// The non-linear axisymmetric F2 problem ([`crate::nonlinear::solve_nonlinear_axisymmetric`]):
+    /// [`BuiltModel::axisymmetric_problem`] with the B-H curves of the materials.
+    ///
+    /// Errors: those of [`BuiltModel::axisymmetric_problem`].
+    pub fn axisymmetric_nonlinear_problem(&self) -> Result<AxisymmetricNonlinearProblem<'_>> {
+        Ok(AxisymmetricNonlinearProblem {
+            linear: self.axisymmetric_problem()?,
+            bh: &self.bh,
         })
     }
 
@@ -1675,6 +1710,53 @@ impl BuiltModel {
     /// checked by [`crate::transient::FieldCircuitDevice::new`].
     pub fn transient(&self, windings: &[(String, f64)]) -> Result<CustomTransient> {
         self.require_planar("F5 transient magnetodynamics")?;
+        let out = self.windings(windings)?;
+        let ModelKind::Planar { length_z } = self.geometry.kind else {
+            return invalid("F5 transient magnetodynamics needs a planar model".into());
+        };
+        Ok(CustomTransient {
+            mu_r: self.mu_r.clone(),
+            sigma: self.sigma.clone(),
+            windings: out,
+            dirichlet: self.dirichlet_boundary()?.clone(),
+            length_z,
+            bh: self.bh.clone(),
+        })
+    }
+
+    /// The axisymmetric F5 data (v2.9.0) with one winding per entry of `windings` =
+    /// (coil name, R_s in Ω), as [`BuiltModel::transient`]: solid conductors of a listed coil
+    /// are rings with terminals (loop voltage), solid conductors of unlisted coils and other
+    /// conducting regions are closed rings (free ring current). ψ = 0 on the axis and on the
+    /// Dirichlet boundary, if the model has Dirichlet conditions (natural boundary otherwise).
+    /// Solve it with [`crate::transient::FieldCircuitDevice::new_axisymmetric`].
+    ///
+    /// Errors ([`Error::InvalidParameter`]): planar model, the winding errors of
+    /// [`BuiltModel::transient`], the errors of [`BuiltModel::dirichlet_boundary`] when the
+    /// model has Dirichlet conditions.
+    pub fn transient_axisymmetric(&self, windings: &[(String, f64)]) -> Result<CustomAxiTransient> {
+        self.require_axisymmetric("axisymmetric F5 transient magnetodynamics")?;
+        let out = self.windings(windings)?;
+        let any = self
+            .model
+            .boundary_conditions
+            .iter()
+            .any(|b| matches!(b.condition, BoundaryKind::Dirichlet { .. }));
+        Ok(CustomAxiTransient {
+            mu_r: self.mu_r.clone(),
+            sigma: self.sigma.clone(),
+            windings: out,
+            dirichlet: if any {
+                Some(self.dirichlet_boundary()?.clone())
+            } else {
+                None
+            },
+            bh: self.bh.clone(),
+        })
+    }
+
+    /// One [`Winding`] per (coil name, R_s in Ω).
+    fn windings(&self, windings: &[(String, f64)]) -> Result<Vec<Winding>> {
         if windings.is_empty() {
             return invalid("F5 needs at least one winding (coil)".into());
         }
@@ -1707,17 +1789,36 @@ impl BuiltModel {
             }
             out.push(w);
         }
-        let ModelKind::Planar { length_z } = self.geometry.kind else {
-            return invalid("F5 transient magnetodynamics needs a planar model".into());
-        };
-        Ok(CustomTransient {
-            mu_r: self.mu_r.clone(),
-            sigma: self.sigma.clone(),
-            windings: out,
-            dirichlet: self.dirichlet_boundary()?.clone(),
-            length_z,
-            bh: self.bh.clone(),
-        })
+        Ok(out)
+    }
+}
+
+/// The axisymmetric transient (F5) data of a custom model (owned), from
+/// [`BuiltModel::transient_axisymmetric`]; ports, losses and energies of the whole body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomAxiTransient {
+    /// μ_r (dimensionless) per meshed material.
+    pub mu_r: Vec<(MaterialId, f64)>,
+    /// σ in S/m per meshed material.
+    pub sigma: Vec<(MaterialId, f64)>,
+    /// The windings (ports) in the order asked for.
+    pub windings: Vec<Winding>,
+    /// Boundary with ψ = 0 besides the axis (`None`: natural boundary).
+    pub dirichlet: Option<DirichletBoundary>,
+    /// B-H curves of the meshed materials (empty: linear).
+    pub bh: Vec<(MaterialId, BhCurve)>,
+}
+
+impl CustomAxiTransient {
+    /// The axisymmetric F5 problem on `mesh` (the model's mesh, [`BuiltModel::mesh`]).
+    pub fn problem<'a>(&'a self, mesh: &'a Mesh) -> AxiFieldProblem<'a> {
+        AxiFieldProblem {
+            mesh,
+            mu_r: &self.mu_r,
+            sigma: &self.sigma,
+            windings: &self.windings,
+            dirichlet: self.dirichlet.as_ref(),
+        }
     }
 }
 

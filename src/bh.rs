@@ -2,12 +2,19 @@
 //!
 //! **Interpolation.** The curve is given as points (H_k, B_k), H in A/m and B in T, both
 //! strictly increasing (the origin is added when missing). It is stored as H(B), the
-//! piecewise cubic Hermite interpolant with Fritsch–Carlson tangents: secants
-//! δ_k = (H_{k+1} − H_k)/(B_{k+1} − B_k) > 0, tangents m_k = (δ_{k−1} + δ_k)/2 inside and the
-//! one-sided secant at the ends, limited so that α² + β² ≤ 9 with α = m_k/δ_k,
-//! β = m_{k+1}/δ_k. The interpolant is monotone (dH/dB ≥ 0), passes through every point and
+//! piecewise cubic Hermite interpolant with Fritsch–Butland tangents (since v2.9.0): secants
+//! δ_k = (H_{k+1} − H_k)/(B_{k+1} − B_k) > 0, inside the weighted harmonic mean
+//! m_k = (w1 + w2)/(w1/δ_{k−1} + w2/δ_k) with w1 = 2·Δ_k + Δ_{k−1}, w2 = Δ_k + 2·Δ_{k−1}
+//! (Δ the B steps), at the ends the one-sided secant. Every tangent is at most 3 times the
+//! smaller adjacent secant, inside the monotonicity region of Fritsch & Carlson, so the
+//! interpolant is monotone (dH/dB ≥ 0) without a limiter; it passes through every point and
 //! reproduces straight-line data exactly (F. N. Fritsch, R. E. Carlson, "Monotone piecewise
-//! cubic interpolation", SIAM J. Numer. Anal. 17 (1980) 238–246).
+//! cubic interpolation", SIAM J. Numer. Anal. 17 (1980) 238–246; F. N. Fritsch, J. Butland,
+//! "A method for constructing local monotone piecewise cubic interpolants", SIAM J. Sci.
+//! Stat. Comput. 5 (1984) 300–304). Unlike the arithmetic mean with the Fritsch–Carlson
+//! limiter (until v2.8.0), a sparse table with a sharp knee keeps a tangent near the small
+//! secant below the knee instead of a near-zero dH/dB (μ_r(0) ≈ 10⁸), which made the Newton
+//! tangent of F2/F5 almost singular.
 //!
 //! **Above the last point** H is extended linearly with the slope
 //! dH/dB = min(δ_last, 1/μ0): the incremental permeability of a saturated material never drops
@@ -106,20 +113,16 @@ impl BhCurve {
         let delta: Vec<f64> = (0..n - 1)
             .map(|k| (h[k + 1] - h[k]) / (b[k + 1] - b[k]))
             .collect();
+        // Fritsch–Butland tangents: the weighted harmonic mean of the neighbouring secants
+        // (MATLAB pchip), ≤ 3·min(δ_{k−1}, δ_k), so α, β ≤ 3 and the interpolant is monotone
+        // without a limiter; the ends take the one-sided secant.
         let mut m = vec![0.0; n];
         m[0] = delta[0];
         m[n - 1] = delta[n - 2];
         for k in 1..n - 1 {
-            m[k] = 0.5 * (delta[k - 1] + delta[k]);
-        }
-        for k in 0..n - 1 {
-            let (a, be) = (m[k] / delta[k], m[k + 1] / delta[k]);
-            let s = a * a + be * be;
-            if s > 9.0 {
-                let tau = 3.0 / s.sqrt();
-                m[k] = tau * a * delta[k];
-                m[k + 1] = tau * be * delta[k];
-            }
+            let (hl, hr) = (b[k] - b[k - 1], b[k + 1] - b[k]);
+            let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
+            m[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
         }
         let slope_end = delta[n - 2].min(1.0 / MU_0);
         let mut c = Self {
@@ -291,6 +294,30 @@ mod tests {
         }
         let (_, k) = c.newton_terms(0.04);
         assert!(k.abs() < 1e-6 / mu);
+    }
+
+    #[test]
+    fn fritsch_butland_tangent_matches_the_hand_value() {
+        // Sparse sharp-knee table (B in T): (0, 0), (1.6, 20 A/m), (1.6 + μ0·1e6, 1e6 A/m).
+        // Secants of H(B): δ0 = 20/1.6 = 12.5, δ1 = (1e6 − 20)/(μ0·1e6); with h_l = 1.6,
+        // h_r = μ0·1e6, w1 = 2h_r + h_l, w2 = h_r + 2h_l the interior tangent is
+        // m1 = (w1 + w2)/(w1/δ0 + w2/δ1) = 26.043016687949365 A/(m·T) (Fritsch & Butland
+        // 1984, by hand with μ0 = 1.25663706212e-6).
+        let c = BhCurve::new(&[[0.0, 0.0], [20.0, 1.6], [1e6, 1.6 + MU_0 * 1e6]]).unwrap();
+        let m1 = 26.043016687949365;
+        assert!((c.dh_db(1.6) / m1 - 1.0).abs() < 1e-9, "{}", c.dh_db(1.6));
+        // Cubic Hermite midpoint of segment 0: (H0 + H1)/2 + ΔB·(m0 − m1)/8 with m0 = δ0.
+        let mid = 10.0 + 1.6 * (12.5 - m1) / 8.0;
+        assert!((c.h(0.8) / mid - 1.0).abs() < 1e-9, "{} vs {mid}", c.h(0.8));
+        // Monotone: dH/dB ≥ 0 and H increasing on a fine scan over the whole table.
+        let mut h_prev = -1.0;
+        for k in 0..=2000 {
+            let b = 2.9 * k as f64 / 2000.0;
+            assert!(c.dh_db(b) >= 0.0, "dH/dB < 0 at {b} T");
+            let h = c.h(b);
+            assert!(h > h_prev || k == 0, "H not increasing at {b} T");
+            h_prev = h;
+        }
     }
 
     #[test]
