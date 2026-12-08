@@ -76,6 +76,7 @@
 use jouleon_core::circuit::{CompanionDevice, Linearization, MAX_NEWTON_ITERATIONS};
 use jouleon_core::{Error, Result};
 
+use crate::axisymmetric::{psi_elements, PsiElement};
 use crate::bh::BhCurve;
 use crate::eddy::{DirichletBoundary, EddyConductor};
 use crate::fe::P1Element;
@@ -127,6 +128,26 @@ pub struct TransientProblem<'a> {
     pub length_z: f64,
 }
 
+/// Transient magnetodynamic problem on an axisymmetric mesh (x = r ≥ 0, y = z, m), solved
+/// for the flux function ψ = r·A_φ (see the module docs, "Axisymmetric models").
+#[derive(Debug, Clone, Copy)]
+pub struct AxiFieldProblem<'a> {
+    /// The mesh on the r–z half plane (m).
+    pub mesh: &'a Mesh,
+    /// Relative permeability μ_r (dimensionless, finite and > 0) per material; every material
+    /// without a B-H curve needs an entry.
+    pub mu_r: &'a [(MaterialId, f64)],
+    /// Conductivity σ in S/m (finite and ≥ 0) per material; a material without an entry is
+    /// non-conducting.
+    pub sigma: &'a [(MaterialId, f64)],
+    /// The windings (ports), at least one. A solid conductor is a ring with a gap whose
+    /// terminals are in the winding (loop voltage u_k); it must not touch the axis.
+    /// Conducting regions in no winding are closed rings (u = 0, free ring current).
+    pub windings: &'a [Winding],
+    /// Boundary with ψ = 0 in addition to the axis r = 0 (`None`: only the axis).
+    pub dirichlet: Option<&'a DirichletBoundary>,
+}
+
 /// Waveforms of a transient field run (device record), sampled at t_k = k·h.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TransientFieldResult {
@@ -149,8 +170,17 @@ pub struct TransientFieldResult {
     /// σ·|J/σ|² averaged over the triangle, stranded parts (R_s − R_lead)·i²/(l_z·S_w) uniform
     /// over the stranded area S_w of the winding; 0 elsewhere. All zeros before the first such step.
     pub loss_density_w_per_m3: Vec<f64>,
-    /// Vector potential A per mesh vertex at the last time point, Wb/m.
+    /// Vector potential A per mesh vertex at the last time point, Wb/m (axisymmetric: A_φ =
+    /// ψ/r, 0 on the axis).
     pub a_wb_per_m: Vec<f64>,
+    /// Axisymmetric models: the flux function ψ = r·A_φ per vertex at the last time point,
+    /// Wb/rad (2π·ψ is the flux through the circle of radius r, contours are flux lines);
+    /// empty for planar models.
+    pub psi_wb_per_rad: Vec<f64>,
+    /// Axisymmetric models: `ring_currents_a[k][j]` is the current in A (along +φ) of closed
+    /// ring k (a conducting region in no winding, in region order) at t_j; empty for planar
+    /// models (floating conductors there carry no net current).
+    pub ring_currents_a: Vec<Vec<f64>>,
     /// Number of mesh vertices.
     pub vertices: usize,
     /// Number of mesh triangles.
@@ -169,6 +199,19 @@ pub struct TransientFieldResult {
 /// Assembled data that does not depend on h.
 #[derive(Debug, Clone)]
 struct Assembly {
+    /// Axisymmetric (ψ = r·A_φ) instead of planar.
+    axi: bool,
+    /// ψ-element data per triangle (axisymmetric only).
+    psi: Vec<PsiElement>,
+    /// r of every vertex in m (axisymmetric only), for A_φ = ψ/r.
+    radius: Vec<f64>,
+    /// Closed ring per triangle (axisymmetric only).
+    ring_owner: Vec<Option<usize>>,
+    /// c of every closed ring (free entries), S: ring current = −cᵀ·Δψ/h.
+    ring_c: Vec<Vec<f64>>,
+    /// Volume measure of the stranded part per winding (planar: m², times l_z; axisymmetric:
+    /// m³), for the loss density.
+    stranded_measure: Vec<f64>,
     triangles: Vec<[usize; 3]>,
     elements: Vec<P1Element>,
     /// Magnetic law per triangle (ν or a B-H curve).
@@ -182,8 +225,6 @@ struct Assembly {
     owner: Vec<Option<usize>>,
     /// Winding of the stranded part per triangle.
     stranded_owner: Vec<Option<usize>>,
-    /// Stranded area per winding in m².
-    stranded_area: Vec<f64>,
     free: Vec<usize>,
     free_index: Vec<usize>,
     k_trip: Vec<(usize, usize, f64)>,
@@ -239,7 +280,45 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<Assembly> {
+/// The geometry-independent description of a problem (planar or axisymmetric).
+struct Spec<'a> {
+    mesh: &'a Mesh,
+    mu_r: &'a [(MaterialId, f64)],
+    sigma: &'a [(MaterialId, f64)],
+    windings: &'a [Winding],
+    dirichlet: Option<&'a DirichletBoundary>,
+    /// Model depth in m (1 for axisymmetric models).
+    length_z: f64,
+    axi: bool,
+}
+
+impl<'a> Spec<'a> {
+    fn planar(p: &TransientProblem<'a>) -> Self {
+        Self {
+            mesh: p.mesh,
+            mu_r: p.mu_r,
+            sigma: p.sigma,
+            windings: p.windings,
+            dirichlet: Some(p.dirichlet),
+            length_z: p.length_z,
+            axi: false,
+        }
+    }
+
+    fn axisymmetric(p: &AxiFieldProblem<'a>) -> Self {
+        Self {
+            mesh: p.mesh,
+            mu_r: p.mu_r,
+            sigma: p.sigma,
+            windings: p.windings,
+            dirichlet: p.dirichlet,
+            length_z: 1.0,
+            axi: true,
+        }
+    }
+}
+
+fn assemble(p: &Spec<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<Assembly> {
     let mesh = p.mesh;
     if !(p.length_z > 0.0 && p.length_z.is_finite()) {
         return Err(Error::InvalidParameter(format!(
@@ -268,10 +347,26 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
         sig.push(s);
     }
     let nonlinear = law.iter().any(|l| matches!(l, Law::Curve(_)));
-    let mut elements = Vec::with_capacity(nt);
-    for t in 0..nt {
-        elements.push(P1Element::of(mesh, t)?);
-    }
+    let psi = if p.axi {
+        psi_elements(mesh)?
+    } else {
+        Vec::new()
+    };
+    let elements: Vec<P1Element> = if p.axi {
+        psi.iter().map(|e| e.pseudo).collect()
+    } else {
+        (0..nt)
+            .map(|t| P1Element::of(mesh, t))
+            .collect::<Result<_>>()?
+    };
+    // r–z (planar: x–y) area of a triangle, m².
+    let area_2d = |t: usize| {
+        if p.axi {
+            psi[t].area_rz
+        } else {
+            elements[t].area
+        }
+    };
 
     // Regions: each in at most one conductor or part.
     let mut used: Vec<RegionId> = Vec::new();
@@ -288,6 +383,7 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
     // Stranded parts first: their triangles are non-conducting in the field.
     let mut stranded_owner: Vec<Option<usize>> = vec![None; nt];
     let mut stranded_area = vec![0.0; nw];
+    let mut stranded_measure = vec![0.0; nw];
     let mut d_full = vec![vec![0.0; nv]; nw];
     for (w, wd) in p.windings.iter().enumerate() {
         if wd.solid.is_empty() && wd.stranded.is_empty() {
@@ -320,7 +416,7 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
             let ts: Vec<usize> = (0..nt)
                 .filter(|&t| part.regions.contains(&mesh.triangle_regions[t]))
                 .collect();
-            let s: f64 = ts.iter().map(|&t| elements[t].area).sum();
+            let s: f64 = ts.iter().map(|&t| area_2d(t)).sum();
             if ts.is_empty() || s <= 0.0 {
                 return Err(Error::InvalidParameter(format!(
                     "winding {w} stranded part {k}: regions {:?} have no triangles",
@@ -328,12 +424,17 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
                 )));
             }
             stranded_area[w] += s;
+            stranded_measure[w] += ts.iter().map(|&t| elements[t].area).sum::<f64>();
             let j = if part.positive { 1.0 } else { -1.0 } * part.turns / s;
             for t in ts {
                 stranded_owner[t] = Some(w);
                 sig[t] = 0.0;
-                for &v in &mesh.triangles[t] {
-                    d_full[w][v] += j * elements[t].area / 3.0;
+                for (i, &v) in mesh.triangles[t].iter().enumerate() {
+                    d_full[w][v] += if p.axi {
+                        j * psi[t].load[i]
+                    } else {
+                        j * elements[t].area / 3.0
+                    };
                 }
             }
         }
@@ -357,6 +458,13 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
                             mesh.triangle_regions[t].0
                         )));
                     }
+                    if p.axi && mesh.triangles[t].iter().any(|&v| mesh.vertices[v].x <= 0.0) {
+                        return Err(Error::InvalidParameter(format!(
+                            "winding {w} solid conductor {k}: region {} touches the axis r = 0 \
+                             (a ring with terminals needs r > 0)",
+                            mesh.triangle_regions[t].0
+                        )));
+                    }
                     owner[t] = Some(idx);
                     any = true;
                 }
@@ -374,7 +482,22 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
     }
     let mut floating: Vec<RegionId> = Vec::new();
     let nl = e.len();
+    let mut ring_owner: Vec<Option<usize>> = vec![None; nt];
+    let mut rings: Vec<RegionId> = Vec::new();
     for t in 0..nt {
+        if p.axi && owner[t].is_none() && sig[t] > 0.0 {
+            // Closed ring: u = 0, no constraint (module docs).
+            let r = mesh.triangle_regions[t];
+            let k = match rings.iter().position(|&x| x == r) {
+                Some(i) => i,
+                None => {
+                    rings.push(r);
+                    rings.len() - 1
+                }
+            };
+            ring_owner[t] = Some(k);
+            continue;
+        }
         if owner[t].is_none() && sig[t] > 0.0 {
             let r = mesh.triangle_regions[t];
             let k = match floating.iter().position(|&x| x == r) {
@@ -391,10 +514,17 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
     let nc = e.len();
 
     // Free numbering.
-    let fixed = p.dirichlet.vertices(mesh);
+    let mut fixed = p.dirichlet.map(|d| d.vertices(mesh)).unwrap_or_default();
+    if p.axi {
+        fixed.extend((0..nv).filter(|&v| mesh.vertices[v].x == 0.0));
+        fixed.sort_unstable();
+        fixed.dedup();
+    }
     if fixed.is_empty() {
         return Err(Error::InvalidParameter(
-            "no Dirichlet boundary (A = 0): the selection has no domain-boundary vertex".into(),
+            "no Dirichlet boundary (A = 0): the selection has no domain-boundary vertex \
+             (axisymmetric: and no vertex on the axis)"
+                .into(),
         ));
     }
     let mut is_fixed = vec![false; nv];
@@ -414,6 +544,7 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
     let mut k_trip = Vec::with_capacity(9 * nt);
     let mut m_trip = Vec::new();
     let mut c_full = vec![vec![0.0; nv]; nc];
+    let mut ring_c_full = vec![vec![0.0; nv]; rings.len()];
     let mut g = vec![0.0; nc];
     for t in 0..nt {
         let el = &elements[t];
@@ -424,6 +555,16 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
         };
         let tri = mesh.triangles[t];
         let ms = sig[t] * el.area / 12.0;
+        // Mass entry M_σ,ij: planar σ·A/12·(1 + δ_ij), axisymmetric π·σ·ω_ij.
+        let mass = |i: usize, j: usize| {
+            if p.axi {
+                std::f64::consts::PI * sig[t] * psi[t].omega2[i][j]
+            } else if i == j {
+                2.0 * ms
+            } else {
+                ms
+            }
+        };
         for i in 0..3 {
             let fi = free_index[tri[i]];
             if fi == usize::MAX {
@@ -437,15 +578,33 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
                 if let Some(ke) = &ke {
                     k_trip.push((fi, fj, ke[i][j]));
                 }
-                if ms > 0.0 {
-                    m_trip.push((fi, fj, if i == j { 2.0 * ms } else { ms }));
+                if sig[t] > 0.0 {
+                    m_trip.push((fi, fj, mass(i, j)));
                 }
             }
         }
+        // c_v: planar σ·A/3, axisymmetric σ·ω_v/2 (S); G: planar σ·A, axisymmetric
+        // σ·ω0/(4π) (S).
+        let c_of = |i: usize| {
+            if p.axi {
+                0.5 * sig[t] * psi[t].omega[i]
+            } else {
+                sig[t] * el.area / 3.0
+            }
+        };
         if let Some(k) = owner[t] {
-            g[k] += sig[t] * el.area;
-            for &v in &tri {
-                c_full[k][v] += sig[t] * el.area / 3.0;
+            g[k] += if p.axi {
+                sig[t] * psi[t].omega0 / (4.0 * std::f64::consts::PI)
+            } else {
+                sig[t] * el.area
+            };
+            for (i, &v) in tri.iter().enumerate() {
+                c_full[k][v] += c_of(i);
+            }
+        }
+        if let Some(k) = ring_owner[t] {
+            for (i, &v) in tri.iter().enumerate() {
+                ring_c_full[k][v] += c_of(i);
             }
         }
     }
@@ -453,7 +612,18 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
     let restrict = |full: &Vec<f64>| -> Vec<f64> { free.iter().map(|&v| full[v]).collect() };
     let c = c_full.iter().map(restrict).collect();
     let d = d_full.iter().map(restrict).collect();
+    let ring_c = ring_c_full.iter().map(restrict).collect();
     Ok(Assembly {
+        axi: p.axi,
+        psi,
+        radius: if p.axi {
+            mesh.vertices.iter().map(|v| v.x).collect()
+        } else {
+            Vec::new()
+        },
+        ring_owner,
+        ring_c,
+        stranded_measure,
         triangles: mesh.triangles.clone(),
         elements,
         law,
@@ -462,7 +632,6 @@ fn assemble(p: &TransientProblem<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<As
         sig,
         owner,
         stranded_owner,
-        stranded_area,
         free,
         free_index,
         k_trip,
@@ -833,6 +1002,30 @@ impl<'a> FieldCircuitDevice<'a> {
         bh: &[(MaterialId, BhCurve)],
         average_from: f64,
     ) -> Result<Self> {
+        Self::from_spec(&Spec::planar(problem), bh, average_from)
+    }
+
+    /// The axisymmetric device (module docs, "Axisymmetric models"): ports, losses and
+    /// energies of the whole body of revolution, with B-H curves as in
+    /// [`FieldCircuitDevice::new_nonlinear`] (empty `bh`: linear). Conducting regions in no
+    /// winding are closed rings; their currents are recorded in
+    /// [`TransientFieldResult::ring_currents_a`].
+    ///
+    /// Errors: those of [`FieldCircuitDevice::new_nonlinear`] (without length_z), a vertex
+    /// with r < 0, a solid winding conductor that touches the axis.
+    pub fn new_axisymmetric(
+        problem: &AxiFieldProblem<'_>,
+        bh: &[(MaterialId, BhCurve)],
+        average_from: f64,
+    ) -> Result<Self> {
+        Self::from_spec(&Spec::axisymmetric(problem), bh, average_from)
+    }
+
+    fn from_spec(
+        problem: &Spec<'_>,
+        bh: &[(MaterialId, BhCurve)],
+        average_from: f64,
+    ) -> Result<Self> {
         if !average_from.is_finite() {
             return Err(Error::InvalidParameter(format!(
                 "average_from must be finite s, got {average_from}"
@@ -851,6 +1044,12 @@ impl<'a> FieldCircuitDevice<'a> {
             w_num_j: vec![0.0],
             loss_density_w_per_m3: vec![0.0; nt],
             a_wb_per_m: vec![0.0; asm.nv],
+            psi_wb_per_rad: if asm.axi {
+                vec![0.0; asm.nv]
+            } else {
+                Vec::new()
+            },
+            ring_currents_a: vec![vec![0.0]; asm.ring_c.len()],
             vertices: asm.nv,
             triangles: nt,
             pcg_solves: 0,
@@ -1175,8 +1374,8 @@ impl<'a> FieldCircuitDevice<'a> {
         let window = t > self.average_from;
         let stranded_p: Vec<f64> = (0..nw)
             .map(|w| {
-                if asm.stranded_area[w] > 0.0 {
-                    asm.r_winding[w] * i[w] * i[w] / (lz * asm.stranded_area[w])
+                if asm.stranded_measure[w] > 0.0 {
+                    asm.r_winding[w] * i[w] * i[w] / (lz * asm.stranded_measure[w])
                 } else {
                     0.0
                 }
@@ -1204,18 +1403,39 @@ impl<'a> FieldCircuitDevice<'a> {
                     w_num += 0.5 * nu * el.area * (gd[0] * gd[0] + gd[1] * gd[1]);
                 }
             }
-            let p = if let Some(k) = asm.owner[tix] {
-                // w = J/σ = u_k − ΔA/h (P1); mean of w² = (Σw_i² + (Σw_i)²)/12.
-                let wv = dv.map(|d| u[k] - d / h);
-                let s2: f64 = wv.iter().map(|x| x * x).sum();
-                let s = wv[0] + wv[1] + wv[2];
-                asm.sig[tix] * (s2 + s * s) / 12.0
+            let u_t = match (asm.owner[tix], asm.ring_owner[tix]) {
+                (Some(k), _) => Some(u[k]),
+                (None, Some(_)) => Some(0.0),
+                _ => None,
+            };
+            let p = if let Some(uk) = u_t {
+                if asm.axi {
+                    // P_t = π·σ·[(u/2π)²·ω0 − 2·(u/2π)·Σω_i·ψ̇_i + Σω_ij·ψ̇_i·ψ̇_j] over the
+                    // element volume π·Â (module docs).
+                    let e = &asm.psi[tix];
+                    let ud = uk / (2.0 * std::f64::consts::PI);
+                    let pd = dv.map(|d| d / h);
+                    let mut q = if uk == 0.0 { 0.0 } else { ud * ud * e.omega0 };
+                    for a in 0..3 {
+                        q -= 2.0 * ud * e.omega[a] * pd[a];
+                        for b in 0..3 {
+                            q += e.omega2[a][b] * pd[a] * pd[b];
+                        }
+                    }
+                    asm.sig[tix] * q / e.area_hat
+                } else {
+                    // w = J/σ = u_k − ΔA/h (P1); mean of w² = (Σw_i² + (Σw_i)²)/12.
+                    let wv = dv.map(|d| uk - d / h);
+                    let s2: f64 = wv.iter().map(|x| x * x).sum();
+                    let s = wv[0] + wv[1] + wv[2];
+                    asm.sig[tix] * (s2 + s * s) / 12.0
+                }
             } else if let Some(w) = asm.stranded_owner[tix] {
                 stranded_p[w]
             } else {
                 0.0
             };
-            if asm.owner[tix].is_some() {
+            if u_t.is_some() {
                 p_field += p * el.area;
             }
             if window {
@@ -1236,7 +1456,25 @@ impl<'a> FieldCircuitDevice<'a> {
         rec.w_mag_j.push(lz * w_mag);
         let last = rec.w_num_j.last().copied().unwrap_or(0.0);
         rec.w_num_j.push(last + lz * w_num);
-        rec.a_wb_per_m = a_f;
+        // Ring currents −cᵀ·Δψ/h (axisymmetric closed rings).
+        for (k, c) in asm.ring_c.iter().enumerate() {
+            let di: f64 = c
+                .iter()
+                .zip(a.iter().zip(&self.a_old))
+                .map(|(cv, (an, ao))| cv * (an - ao))
+                .sum();
+            rec.ring_currents_a[k].push(-di / h);
+        }
+        if asm.axi {
+            rec.a_wb_per_m = a_f
+                .iter()
+                .zip(&asm.radius)
+                .map(|(psi, r)| if *r > 0.0 { psi / r } else { 0.0 })
+                .collect();
+            rec.psi_wb_per_rad = a_f;
+        } else {
+            rec.a_wb_per_m = a_f;
+        }
         if self.a_h_prev.len() == 2 {
             self.a_h_prev.remove(0);
         }
