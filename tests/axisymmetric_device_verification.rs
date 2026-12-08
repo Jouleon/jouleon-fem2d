@@ -249,6 +249,10 @@ fn closed_ring_carries_the_induced_current() {
     assert_eq!(rec.ring_currents_a.len(), 1);
     let ring = &rec.ring_currents_a[0];
     let i_inf = m * k / r_t;
+    // Tolerance 1 %: the closed form is the thin-ring lumped model (L_t from the flux
+    // through the mean radius r_m, uniform E across the 0.1 mm ring, which the field model
+    // resolves with the 0.25 mm mesh only coarsely); the model difference is of the order of
+    // the relative ring width (b_t − a_t)/r_m ≈ 2 %, mostly cancelling between R_t and L_t.
     for n in [5, 20, 60] {
         let exact = -i_inf * (1.0 - (1.0 + h / tau).powi(-n));
         assert!(
@@ -257,7 +261,8 @@ fn closed_ring_carries_the_induced_current() {
             ring[n as usize]
         );
     }
-    // Ring loss R_t·i² (the only conductor).
+    // Ring loss R_t·i² (the only conductor). Tolerance 2 %: the loss is quadratic in the
+    // current, so the 1 % budget of the current doubles.
     let p = rec.p_ohm_w[60];
     assert!(
         (p / (r_t * ring[60] * ring[60]) - 1.0).abs() < 2e-2,
@@ -403,6 +408,8 @@ fn sharp_knee_jump_converges_with_the_damped_newton_step() {
         psi_f5 / psi_ref - 1.0,
         rec.newton_iterations
     );
+    // Tolerance 1 %: P1 discretisation of the strongly non-linear core at template fineness
+    // 0.15 (the reference integrates the same law exactly). Observed −0.73 %.
     assert!(
         (psi_f5 / psi_ref - 1.0).abs() < 1e-2,
         "F5 Ψ {psi_f5} vs closed form {psi_ref}"

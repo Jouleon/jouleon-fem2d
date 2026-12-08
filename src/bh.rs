@@ -297,6 +297,30 @@ mod tests {
     }
 
     #[test]
+    fn fritsch_butland_tangent_matches_the_hand_value() {
+        // Sparse sharp-knee table (B in T): (0, 0), (1.6, 20 A/m), (1.6 + μ0·1e6, 1e6 A/m).
+        // Secants of H(B): δ0 = 20/1.6 = 12.5, δ1 = (1e6 − 20)/(μ0·1e6); with h_l = 1.6,
+        // h_r = μ0·1e6, w1 = 2h_r + h_l, w2 = h_r + 2h_l the interior tangent is
+        // m1 = (w1 + w2)/(w1/δ0 + w2/δ1) = 26.043016687949365 A/(m·T) (Fritsch & Butland
+        // 1984, by hand with μ0 = 1.25663706212e-6).
+        let c = BhCurve::new(&[[0.0, 0.0], [20.0, 1.6], [1e6, 1.6 + MU_0 * 1e6]]).unwrap();
+        let m1 = 26.043016687949365;
+        assert!((c.dh_db(1.6) / m1 - 1.0).abs() < 1e-9, "{}", c.dh_db(1.6));
+        // Cubic Hermite midpoint of segment 0: (H0 + H1)/2 + ΔB·(m0 − m1)/8 with m0 = δ0.
+        let mid = 10.0 + 1.6 * (12.5 - m1) / 8.0;
+        assert!((c.h(0.8) / mid - 1.0).abs() < 1e-9, "{} vs {mid}", c.h(0.8));
+        // Monotone: dH/dB ≥ 0 and H increasing on a fine scan over the whole table.
+        let mut h_prev = -1.0;
+        for k in 0..=2000 {
+            let b = 2.9 * k as f64 / 2000.0;
+            assert!(c.dh_db(b) >= 0.0, "dH/dB < 0 at {b} T");
+            let h = c.h(b);
+            assert!(h > h_prev || k == 0, "H not increasing at {b} T");
+            h_prev = h;
+        }
+    }
+
+    #[test]
     fn passes_through_points_is_monotone_and_saturates_to_mu0() {
         let pts = [
             [0.0, 0.0],

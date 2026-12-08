@@ -133,6 +133,23 @@ impl PsiElement {
                 }
             }
         }
+        // A triangle with an edge on the axis: s = s_v·λ_v with the free vertex v, and
+        // 1/√s is singular along a whole edge, which the rule above under-integrates by 18 %
+        // (first-order error of the coil area and load of a winding that touches the axis).
+        // Exact moments over the reference simplex (∫ f dA = 2Â·∫∫ f dλ):
+        // ∫ 1/√s = (8/3)·Â/√s_v, ∫ λ_v/√s = (8/15)·Â/√s_v and (16/15)·Â/√s_v for each axis
+        // vertex. The 1/s moments that multiply the free value (ω_v = Â/s_v, ω_vv = Â/(3s_v))
+        // are polynomials there and exact in the rule; the divergent ω0 only meets the fixed
+        // axis values (ψ = 0) or solid conductors, which may not touch the axis.
+        let on_axis: Vec<usize> = (0..3).filter(|&i| p[i].x == 0.0).collect();
+        if on_axis.len() == 2 {
+            let v = (0..3).find(|i| !on_axis.contains(i)).unwrap_or(0);
+            let r = a / p[v].x.sqrt();
+            area_rz = 0.5 * 8.0 / 3.0 * r;
+            for (i, l) in load.iter_mut().enumerate() {
+                *l = PI * if i == v { 8.0 / 15.0 } else { 16.0 / 15.0 } * r;
+            }
+        }
         let m = omega0 / a;
         let grads = e.grads.map(|g| [2.0 * g[0], m.sqrt() * g[1]]);
         Ok(Self {
@@ -520,6 +537,55 @@ mod tests {
         .unwrap()
         .l_h[0][0];
         (l, solenoid_l(a, b, height, n, mu_r))
+    }
+
+    #[test]
+    fn winding_on_the_axis_converges_at_second_order() {
+        // Stranded winding 0 ≤ r ≤ b (touching the axis), air to 12 mm: L = μ0·N²/H·π·b²/6
+        // (the closed form with a = 0). Triangles with an edge on the axis use the exact
+        // 1/√s moments; with the quadrature alone the error was +3.0 % at h = 1 mm and only
+        // first order (physics review v2.9.0).
+        let (b, height, n) = (5e-3, 4e-3, 10.0);
+        let err: Vec<f64> = [0.5e-3_f64, 0.25e-3]
+            .iter()
+            .map(|&h| {
+                let all: Vec<f64> = (0..=(12e-3_f64 / h).round() as usize)
+                    .map(|i| i as f64 * h)
+                    .collect();
+                let mesh = grid(&all, height, (height / h).ceil() as usize, |r| {
+                    if r < b {
+                        1
+                    } else {
+                        2
+                    }
+                });
+                let coils = [Coil {
+                    parts: vec![CoilPart {
+                        regions: vec![RegionId(1)],
+                        turns: n,
+                        positive: true,
+                    }],
+                }];
+                let mu = [(MaterialId(1), 1.0), (MaterialId(2), 1.0)];
+                let l = axisymmetric_inductance_matrix(&AxisymmetricProblem {
+                    mesh: &mesh,
+                    mu_r: &mu,
+                    coils: &coils,
+                    dirichlet: &[],
+                })
+                .unwrap()
+                .l_h[0][0];
+                l / (MU_0 * n * n / height * PI * b * b / 6.0) - 1.0
+            })
+            .collect();
+        // Measured −4.4e-3 and −9.8e-4 (order 2.2); before the exact moments +1.9 % at
+        // h = 0.5 mm (order 0.6 between 1 and 0.5 mm).
+        assert!(
+            err[0].abs() < 6e-3 && err[1].abs() < 1.5e-3,
+            "errors {err:?}"
+        );
+        let order = (err[0] / err[1]).log2();
+        assert!((1.8..2.3).contains(&order), "order {order}, errors {err:?}");
     }
 
     #[test]

@@ -149,14 +149,17 @@ impl Default for NewtonOptions {
 /// Result of [`solve_nonlinear`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NonlinearSolution {
-    /// Vector potential A_z per mesh vertex, Wb/m.
+    /// Vector potential A_z per mesh vertex, Wb/m. Axisymmetric problems
+    /// ([`solve_nonlinear_axisymmetric`]): the flux function ψ = r·A_φ, Wb/rad.
     pub a_wb_per_m: Vec<f64>,
-    /// Flux linkage per unit length Ψ'_i of every coil, Wb/m.
+    /// Flux linkage per unit length Ψ'_i of every coil, Wb/m (axisymmetric: Ψ_i of the
+    /// whole body, Wb).
     pub flux_linkage_wb_per_m: Vec<f64>,
     /// Differential inductance matrix L'_diff,ij = ∂Ψ'_i/∂I_j at the solution, H/m
-    /// (symmetric positive definite).
+    /// (symmetric positive definite; axisymmetric: whole body, H).
     pub l_differential_h_per_m: Vec<Vec<f64>>,
-    /// Stored magnetic energy per unit length W' = ∫w(B) dA, J/m.
+    /// Stored magnetic energy per unit length W' = ∫w(B) dA, J/m (axisymmetric: whole body,
+    /// W = ∫w(B) dV in J).
     pub energy_j_per_m: f64,
     /// Newton iterations used (count; 0 when the start vector already satisfies the
     /// tolerance).
@@ -176,11 +179,12 @@ pub struct NonlinearSolution {
 pub struct InductancePoint {
     /// Coil current I in A (per turn).
     pub current_a: f64,
-    /// Flux linkage per unit length Ψ'(I), Wb/m.
+    /// Flux linkage per unit length Ψ'(I), Wb/m (axisymmetric
+    /// [`inductance_curve_axisymmetric`]: Ψ(I) of the whole body, Wb).
     pub flux_linkage_wb_per_m: f64,
-    /// Apparent inductance Ψ'/I in H/m (the differential value at I = 0).
+    /// Apparent inductance Ψ'/I in H/m (the differential value at I = 0; axisymmetric: H).
     pub l_apparent_h_per_m: f64,
-    /// Differential inductance dΨ'/dI in H/m.
+    /// Differential inductance dΨ'/dI in H/m (axisymmetric: H).
     pub l_differential_h_per_m: f64,
     /// [`NonlinearSolution::elements_beyond_table`] of this point (count).
     pub elements_beyond_table: usize,
