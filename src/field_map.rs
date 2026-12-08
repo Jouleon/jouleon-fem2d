@@ -348,7 +348,8 @@ pub struct IsoLine {
 }
 
 impl NodalField {
-    /// Field of the per-vertex `values` (unit of `quantity`, a potential) on `mesh`;
+    /// Field of the per-vertex `values` (unit of `quantity`, a potential; the axisymmetric
+    /// flux Φ = 2π·r·A_φ counts as one, its contours are flux lines) on `mesh`;
     /// `refinement_levels` as in [`FieldMap::new`].
     ///
     /// Errors ([`Error::InvalidParameter`]): a quantity that is not a potential, `values` not
@@ -361,11 +362,14 @@ impl NodalField {
     ) -> Result<Self> {
         if !matches!(
             quantity,
-            FieldQuantity::VectorPotential | FieldQuantity::Potential | FieldQuantity::Temperature
+            FieldQuantity::VectorPotential
+                | FieldQuantity::Potential
+                | FieldQuantity::Temperature
+                | FieldQuantity::MagneticFlux
         ) {
             return Err(Error::InvalidParameter(format!(
-                "nodal fields are potentials (VectorPotential, Potential or Temperature), got \
-                 {quantity:?}"
+                "nodal fields are potentials (VectorPotential, Potential, Temperature or \
+                 MagneticFlux), got {quantity:?}"
             )));
         }
         if mesh.triangles.is_empty() || u32::try_from(mesh.vertices.len()).is_err() {

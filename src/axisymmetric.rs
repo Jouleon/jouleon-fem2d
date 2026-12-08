@@ -593,5 +593,13 @@ mod tests {
             .position(|p| (p.x - a).abs() < 1e-12)
             .unwrap();
         assert!((2.0 * PI * psi[v] / (b_core * PI * a * a) - 1.0).abs() < 1e-4);
+        // The maps: |B| per triangle and the nodal flux Φ = 2π·ψ (flux lines).
+        let maps = axisymmetric_field_maps(&mesh, &psi, FieldQuantity::FluxDensity, 0).unwrap();
+        assert_eq!(maps.map.values, bmag);
+        assert_eq!(maps.nodal.quantity, FieldQuantity::MagneticFlux);
+        assert!((maps.nodal.values[v] / (b_core * PI * a * a) - 1.0).abs() < 1e-4);
+        let flux = axisymmetric_field_maps(&mesh, &psi, FieldQuantity::MagneticFlux, 0).unwrap();
+        assert_eq!(flux.map.unit, "Wb");
+        assert!(axisymmetric_field_maps(&mesh, &psi, FieldQuantity::VectorPotential, 0).is_err());
     }
 }
