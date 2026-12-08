@@ -855,6 +855,22 @@ pub fn heat_flux_magnitude(
         .collect())
 }
 
+/// Map of the heat flux density magnitude |q| = |λ·∇T| per triangle in W/m²
+/// ([`FieldQuantity::HeatFluxDensity`], [`heat_flux_magnitude`]) of a thermal solution on its
+/// `mesh` (planar or axisymmetric: the same per-triangle value). `refinement_levels` as in
+/// [`FieldMap::new`].
+///
+/// Errors: those of [`heat_flux_density`] and [`FieldMap::new`].
+pub fn heat_flux_field_map(
+    mesh: &Mesh,
+    lambda: &[(MaterialId, f64)],
+    solution: &ThermalSolution,
+    refinement_levels: u32,
+) -> Result<FieldMap> {
+    let q = heat_flux_magnitude(mesh, lambda, &solution.t_c)?;
+    FieldMap::new(mesh, FieldQuantity::HeatFluxDensity, q, refinement_levels)
+}
+
 /// One-way coupling F3 → F6: the time-averaged ohmic loss density per triangle in W/m³ of
 /// an eddy-current solution ([`crate::eddy::solve_eddy_current`] of the same `problem`, which
 /// is solved for the loop current 1 A peak) for the RMS loop current `current_rms` (A, finite;

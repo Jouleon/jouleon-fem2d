@@ -43,6 +43,7 @@ use crate::electrostatics::{dot, symmetrize};
 use std::f64::consts::PI;
 
 use crate::fe::{barycentric_point, P1Element, TRI_QUAD_DEG4};
+use crate::field_map::{FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::magnetostatics::{check_part, material_value, Coil};
 use crate::mesh::Mesh;
@@ -380,6 +381,41 @@ pub fn axisymmetric_flux_density(mesh: &Mesh, psi: &[f64]) -> Result<Vec<f64>> {
             g[0].hypot(g[1])
         })
         .collect())
+}
+
+/// Field maps of a flux function `psi` (per vertex, Wb/rad) on the r–z `mesh`: the per
+/// triangle map of `quantity` ([`FieldQuantity::FluxDensity`]: B̄ of
+/// [`axisymmetric_flux_density`] in T; [`FieldQuantity::MagneticFlux`]: the triangle mean of
+/// Φ = 2π·ψ in Wb) and the nodal flux Φ = 2π·ψ (contours are flux lines).
+/// `refinement_levels` as in [`FieldMap::new`].
+///
+/// Errors ([`Error::InvalidParameter`]): another quantity, the errors of
+/// [`axisymmetric_flux_density`], [`FieldMap::new`] and [`NodalField::new`].
+pub fn axisymmetric_field_maps(
+    mesh: &Mesh,
+    psi: &[f64],
+    quantity: FieldQuantity,
+    refinement_levels: u32,
+) -> Result<FieldMaps> {
+    let b = axisymmetric_flux_density(mesh, psi)?;
+    let flux: Vec<f64> = psi.iter().map(|p| 2.0 * PI * p).collect();
+    let values = match quantity {
+        FieldQuantity::FluxDensity => b,
+        FieldQuantity::MagneticFlux => mesh
+            .triangles
+            .iter()
+            .map(|t| t.iter().map(|&v| flux[v]).sum::<f64>() / 3.0)
+            .collect(),
+        q => {
+            return Err(Error::InvalidParameter(format!(
+                "axisymmetric magnetics has no map of {q:?} (use FluxDensity or MagneticFlux)"
+            )))
+        }
+    };
+    Ok(FieldMaps {
+        map: FieldMap::new(mesh, quantity, values, refinement_levels)?,
+        nodal: NodalField::new(mesh, FieldQuantity::MagneticFlux, flux, refinement_levels)?,
+    })
 }
 
 #[cfg(test)]
