@@ -63,6 +63,37 @@
 //! from iteration to iteration, so the circuit is refactorised per Newton solve. The energy
 //! balance above is exact only for linear materials.
 //!
+//! **Damping** (v2.9.0). For frozen port currents i the step equations are the stationarity
+//! conditions of the convex step energy
+//!
+//! Φ(A; i) = ½·AᵀK_lin·A + W_nl(A) + (A − A_old)ᵀM_σ(A − A_old)/(2h) − (h/2)·Σ G_k·u_k(A, i)²
+//! − Σ i_w·d_wᵀA, u_k(A, i) = (i_k + c_kᵀ(A − A_old)/h)/G_k
+//!
+//! (W_nl the energy of the B-H triangles; convex because (c_kᵀx)² ≤ G_k·xᵀM_σ,k·x by
+//! Cauchy–Schwarz). The first [`FULL_NEWTON_STEPS`] linearisations of a step take the full
+//! Newton update A* ← A(i); later ones move A* by α·(A(i) − A*) with α ∈ (0, 1] from a line
+//! search on dΦ/dα (regula falsi, stopped at |Φ'(α)| ≤ 0.1·|Φ'(0)|). A sparse B-H table with a
+//! sharp knee and a jump from deep saturation back to the knee needs this (until v2.8.0 such
+//! a step ended with `NoConvergence`). The Newton cap of the coupled solver is
+//! [`MAX_NEWTON_ITERATIONS`].
+//!
+//! **Axisymmetric models** ([`FieldCircuitDevice::new_axisymmetric`], v2.9.0): the unknown is
+//! the flux function ψ = r·A_φ on the (s = r², z) plane of [`crate::axisymmetric`] (moments
+//! ω0, ω_i, ω_ij of 1/s per triangle, element volume π·Â). With the pseudo elements of that
+//! module the stiffness, the B-H tangent and the energies above apply unchanged, and
+//! M_σ,ij = π·σ·ω_ij, c_k,i = σ·ω_i/2, G_k = Σ σ·ω0/(4π) (the ring conductance ∫σ/(2πr) dr dz),
+//! d_w,i = ±N_p/S_p·π·∫ λ_i/√s ds dz (S_p the r–z area), l_z = 1. u_k is the loop voltage (V)
+//! across the gap of a ring with terminals; a solid winding conductor must not touch the axis.
+//! The current of conductor k is G_k·u_k − c_kᵀΔψ/h, the port voltage
+//! v_w = Σ ±u_k + R_s·i_w + d_wᵀΔψ/h, the loss of a triangle
+//! P_t = π·σ·[(u/2π)²·ω0 − 2·(u/2π)·Σ ω_i·ψ̇_i + Σ ω_ij·ψ̇_i·ψ̇_j] (ψ̇ = Δψ/h). A conducting
+//! region in no winding is a *closed ring*: its potential is single-valued, so u = 0 and it
+//! carries the free current −c_ringᵀΔψ/h (recorded in
+//! [`TransientFieldResult::ring_currents_a`]); in the planar model such a region is a floating
+//! conductor with zero net current instead. ψ = 0 on the axis and on the optional Dirichlet
+//! boundary. The backward-Euler energy identity above holds with these quantities, since G,
+//! c, M_σ and P share the quadrature weights of 1/s.
+//!
 //! **Start.** The field starts de-energised (A = 0, i = 0 at t = 0).
 //!
 //! References: J. Jin, *The Finite Element Method in Electromagnetics*, 3rd ed., Wiley 2014,
@@ -938,6 +969,13 @@ fn field_at(st: &StepData, pd: &Pending, i: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// step counts as converged (dimensionless).
 const NEWTON_TOL: f64 = 1e-9;
 
+/// Regula-falsi iterations of the line search (count).
+const LINE_SEARCH_ITERATIONS: usize = 30;
+
+/// Newton linearisations of one step with full updates; from the next one on, the update is
+/// damped by the energy line search of [`FieldCircuitDevice`] (module docs, "Damping").
+const FULL_NEWTON_STEPS: usize = 20;
+
 /// The F5 field region as an n-port of the MNA transient solver: one port per winding
 /// ([`Winding`]), implementing [`CompanionDevice`] (see the module docs for the equations and
 /// the sign convention). It records the waveforms of every accepted step
@@ -960,6 +998,10 @@ pub struct FieldCircuitDevice<'a> {
     preconditioner: Preconditioner,
     /// Newton iterate of the field (free vertices, Wb/m) of a non-linear device.
     a_star: Vec<f64>,
+    /// Linearisations of the current step (non-linear device).
+    step_linearizations: usize,
+    /// Linear stiffness K_lin (free vertices), for the line search.
+    k_lin: Option<CsrMatrix>,
 }
 
 impl std::fmt::Debug for FieldCircuitDevice<'_> {
@@ -1070,6 +1112,8 @@ impl<'a> FieldCircuitDevice<'a> {
             accepted: 0,
             preconditioner: Preconditioner::default(),
             a_star: vec![0.0; nf],
+            step_linearizations: 0,
+            k_lin: None,
         })
     }
 
@@ -1305,6 +1349,7 @@ impl<'a> FieldCircuitDevice<'a> {
         match currents {
             None => {
                 self.a_star = self.a_old.clone();
+                self.step_linearizations = 0;
                 self.relinearize(t, h)?;
                 let mut lin = current_lin(self)?;
                 lin.converged = false;
@@ -1333,7 +1378,17 @@ impl<'a> FieldCircuitDevice<'a> {
                 if change <= NEWTON_TOL * scale {
                     return current_lin(self);
                 }
-                self.a_star = a_new;
+                self.step_linearizations += 1;
+                if self.step_linearizations > FULL_NEWTON_STEPS {
+                    let alpha = self.line_search(h, i, &a_new)?;
+                    let delta: Vec<f64> =
+                        a_new.iter().zip(&self.a_star).map(|(n, o)| n - o).collect();
+                    for (a, d) in self.a_star.iter_mut().zip(&delta) {
+                        *a += alpha * d;
+                    }
+                } else {
+                    self.a_star = a_new;
+                }
                 self.relinearize(t, h)?;
                 let mut lin = current_lin(self)?;
                 lin.converged = false;
@@ -1483,6 +1538,86 @@ impl<'a> FieldCircuitDevice<'a> {
         self.a_star = a;
         self.accepted += 1;
         Ok(())
+    }
+
+    /// Gradient of the step energy Φ(a; i) of the module docs ("Damping") at the field `a`
+    /// (free vertices) for the frozen winding currents `i`: K_lin·a + N_nl(a) + M_σ·Δa/h −
+    /// Σ c_k·u_k(a, i) − Σ d_w·i_w, with u_k = (i_k + c_kᵀΔa/h)/G_k.
+    fn energy_gradient(&mut self, h: f64, i: &[f64], a: &[f64]) -> Result<Vec<f64>> {
+        if self.k_lin.is_none() {
+            self.k_lin = Some(CsrMatrix::from_triplets(
+                self.asm.free.len(),
+                self.asm.k_trip.clone(),
+            )?);
+        }
+        let asm = &self.asm;
+        let Some(k_lin) = self.k_lin.as_ref() else {
+            return Err(Error::InvalidParameter("no stiffness matrix".into()));
+        };
+        let mut g = k_lin.mul_vec(a)?;
+        let (_, force, _) = nonlinear_terms(asm, a);
+        let da: Vec<f64> = a.iter().zip(&self.a_old).map(|(x, o)| x - o).collect();
+        let m_da = asm.m_mat.mul_vec(&da)?;
+        for ((gv, f), m) in g.iter_mut().zip(&force).zip(&m_da) {
+            *gv += f + m / h;
+        }
+        for (k, c) in asm.c.iter().enumerate() {
+            let ik: f64 = asm.e[k].iter().zip(i).map(|(e, iw)| e * iw).sum();
+            let u = (ik + dot(c, &da) / h) / asm.g[k];
+            for (gv, cv) in g.iter_mut().zip(c) {
+                *gv -= cv * u;
+            }
+        }
+        for (d, iw) in asm.d.iter().zip(i) {
+            for (gv, dv) in g.iter_mut().zip(d) {
+                *gv -= dv * iw;
+            }
+        }
+        Ok(g)
+    }
+
+    /// Step length α ∈ (0, 1] towards the Newton iterate `a_new` that minimises the convex
+    /// step energy Φ(a* + α·δ; i), δ = a_new − a* (module docs, "Damping"): α = 1 when Φ still
+    /// decreases there, else the root of dΦ/dα by the Illinois variant of regula falsi.
+    fn line_search(&mut self, h: f64, i: &[f64], a_new: &[f64]) -> Result<f64> {
+        let delta: Vec<f64> = a_new.iter().zip(&self.a_star).map(|(n, o)| n - o).collect();
+        let a0 = self.a_star.clone();
+        let slope = |alpha: f64, dev: &mut Self| -> Result<f64> {
+            let a: Vec<f64> = a0.iter().zip(&delta).map(|(x, d)| x + alpha * d).collect();
+            Ok(dot(&delta, &dev.energy_gradient(h, i, &a)?))
+        };
+        let (mut lo, mut hi) = (0.0, 1.0);
+        let (mut f_lo, mut f_hi) = (slope(0.0, self)?, slope(1.0, self)?);
+        if f_lo.is_nan() || f_lo >= 0.0 || f_hi <= 0.0 {
+            return Ok(1.0);
+        }
+        // Stop at the strong-Wolfe curvature condition |φ'(α)| ≤ 0.1·|φ'(0)|.
+        let tol = 0.1 * f_lo.abs();
+        let mut side = 0;
+        let mut alpha = 1.0;
+        for _ in 0..LINE_SEARCH_ITERATIONS {
+            alpha = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
+            let f = slope(alpha, self)?;
+            if f.abs() <= tol {
+                break;
+            }
+            if f < 0.0 {
+                lo = alpha;
+                f_lo = f;
+                if side == -1 {
+                    f_hi *= 0.5;
+                }
+                side = -1;
+            } else {
+                hi = alpha;
+                f_hi = f;
+                if side == 1 {
+                    f_lo *= 0.5;
+                }
+                side = 1;
+            }
+        }
+        Ok(alpha.clamp(1e-6, 1.0))
     }
 
     /// Companion R_eq(h) of the field region (row-major, windings × windings, Ω); the same as
