@@ -35,6 +35,7 @@
 //!   and F4 problems (V12-FEM-03).
 //! - [`gmsh`]: import of Gmsh `.msh` ASCII files (v4.1 and v2.2, file text only) into a
 //!   [`Mesh`] with physical groups as regions (V12-FEM-03).
+//! - [`dxf`]: import of 2D DXF drawings (ASCII, file text only) as closed shapes for [`custom`].
 //! - [`thermal`]: F6 planar steady-state heat conduction (fixed temperature, convection,
 //!   adiabatic), heat flow per boundary, F3 → F6 coupling and the electro-thermal σ(T) fixed
 //!   point (V12-FEM-01); axisymmetric F6, σ(T) per conductor region, heat-flux density,
@@ -57,6 +58,7 @@ pub mod constants;
 pub mod current_flow;
 pub mod custom;
 pub(crate) mod decimate;
+pub mod dxf;
 pub mod eddy;
 pub mod electrostatics;
 pub mod fe;
