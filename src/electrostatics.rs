@@ -16,8 +16,20 @@
 //! symmetric and its diagonal equals the energy expression C'_jj = 2W'_j/V², W' = ½·φᵀKφ.
 //! For P1 elements both converge as O(h²) (energy-type quantity).
 //!
+//! **Axisymmetric models** ([`axisymmetric_capacitance_matrix`], [`axisymmetric_potential`];
+//! mesh x = r ≥ 0, y = z, the body of revolution about the axis r = 0): the field equation
+//! is −(1/r)·∂_r(r·ε·∂_rφ) − ∂_z(ε·∂_zφ) = 0, whose weak form carries the weight 2π·r,
+//! ∫ε·∇φ·∇v·2πr dA. For P1 elements ∇λ_i·∇λ_j is constant per triangle, so the element matrix
+//! is the planar one times 2π·r̄ with the centroid radius r̄ (∫r dA = A·r̄, exact). The axis
+//! needs no condition: the weight vanishes there, and the natural condition ∂φ/∂r = 0 is the
+//! symmetry of the field. Charges, the capacitance matrix and the energy are then those of
+//! the whole body: C_ij in F, W_j in J. Conductors and ground are rings, discs, cylinders or
+//! spheres (regions touching the axis are solid bodies). The truncated domain boundary is
+//! natural as in the planar case (no flux leaves); an open problem needs a grounded outer
+//! boundary far away, or the error of the truncation in the result.
+//!
 //! Reference: J. Jin, *The Finite Element Method in Electromagnetics*, 3rd ed., Wiley 2014,
-//! §4.4 (electrostatics, energy and charge extraction); C. R. Paul, *Analysis of
+//! §4.4 (electrostatics, energy and charge extraction), §4.6 (axisymmetric problems); C. R. Paul, *Analysis of
 //! Multiconductor Transmission Lines*, 2nd ed., Wiley 2008, §3.2 (Maxwell capacitance matrix,
 //! symmetry, diagonal dominance).
 
@@ -47,15 +59,17 @@ pub struct ElectrostaticProblem<'a> {
 /// Result of [`capacitance_matrix`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapacitanceMatrix {
-    /// Maxwell capacitance matrix C'_ij in F/m (per unit length of the planar model), conductor
+    /// Maxwell capacitance matrix C'_ij in F/m (per unit length of the planar model; in F for
+    /// the whole body from [`axisymmetric_capacitance_matrix`]), conductor
     /// order as in [`ElectrostaticProblem::conductors`]. Symmetric (exactly, by construction)
     /// and C'_ii > 0. C'_ij ≤ 0 for i ≠ j and row sums ≥ 0 (row sum = partial capacitance to
     /// ground) hold for the exact field and, up to discretisation, for the FEM result (strictly
     /// only on meshes with a discrete maximum principle, e.g. Delaunay without obtuse angles
     /// opposite interface edges).
     pub c: Vec<Vec<f64>>,
-    /// Stored energy per unit length W'_j = ½·φ_jᵀKφ_j for conductor j at 1 V, J/m. Cross-check:
-    /// 2·W'_j equals C'_jj up to solver rounding.
+    /// Stored energy per unit length W'_j = ½·φ_jᵀKφ_j for conductor j at 1 V, J/m (J for the
+    /// whole body of an axisymmetric model). Cross-check: 2·W'_j equals C'_jj up to solver
+    /// rounding.
     pub energy_j_per_m: Vec<f64>,
     /// Number of mesh vertices.
     pub vertices: usize,
@@ -70,11 +84,30 @@ pub struct CapacitanceMatrix {
 /// (shared vertex), a dielectric material without ε_r, an ε_r that is not finite and > 0.
 /// [`Error::SingularMatrix`] when a dielectric part touches no fixed region; errors of the
 /// solver.
-#[allow(clippy::needless_range_loop)] // matrix index notation C[i][j]
 pub fn capacitance_matrix(problem: &ElectrostaticProblem<'_>) -> Result<CapacitanceMatrix> {
+    capacitance_in(problem, false)
+}
+
+/// Computes the Maxwell capacitance matrix of `problem` as an axisymmetric model (mesh
+/// x = r ≥ 0 in m, y = z in m; module docs): C_ij in F and the energies in J of the whole
+/// body of revolution.
+///
+/// Errors: those of [`capacitance_matrix`], and [`Error::InvalidParameter`] for a mesh vertex
+/// with r < 0 or not finite.
+pub fn axisymmetric_capacitance_matrix(
+    problem: &ElectrostaticProblem<'_>,
+) -> Result<CapacitanceMatrix> {
+    capacitance_in(problem, true)
+}
+
+#[allow(clippy::needless_range_loop)] // matrix index notation C[i][j]
+fn capacitance_in(
+    problem: &ElectrostaticProblem<'_>,
+    axisymmetric: bool,
+) -> Result<CapacitanceMatrix> {
     let mesh = problem.mesh;
     let n = mesh.vertices.len();
-    let (k, owner, conductor_vertices) = setup(problem)?;
+    let (k, owner, conductor_vertices) = setup(problem, axisymmetric)?;
 
     let fixed: Vec<usize> = (0..n).filter(|&v| owner[v].is_some()).collect();
     let b = vec![0.0; n];
@@ -113,11 +146,24 @@ type Setup = (
 /// Owner tag of a ground vertex in [`setup`].
 const GROUND: usize = usize::MAX;
 
-/// Checks `problem` and assembles the stiffness matrix; returns it, the owner of every vertex
+/// Checks `problem` and assembles the stiffness matrix (with the weight 2π·r̄ per triangle
+/// when `axisymmetric`, module docs); returns it, the owner of every vertex
 /// (None = free, Some(k) = conductor k, Some([`GROUND`]) = ground) and the vertices of every
 /// conductor.
-fn setup(problem: &ElectrostaticProblem<'_>) -> Result<Setup> {
+fn setup(problem: &ElectrostaticProblem<'_>, axisymmetric: bool) -> Result<Setup> {
     let mesh = problem.mesh;
+    if axisymmetric {
+        if let Some(p) = mesh
+            .vertices
+            .iter()
+            .find(|p| !(p.x >= 0.0 && p.x.is_finite()))
+        {
+            return Err(Error::InvalidParameter(format!(
+                "axisymmetric mesh has a vertex with r = {} m (needs r >= 0)",
+                p.x
+            )));
+        }
+    }
     if problem.conductors.is_empty() {
         return Err(Error::InvalidParameter(
             "electrostatics needs at least one conductor".into(),
@@ -194,6 +240,13 @@ fn setup(problem: &ElectrostaticProblem<'_>) -> Result<Setup> {
         }
         coeff.push(EPSILON_0 * eps_r);
     }
+    if axisymmetric {
+        // ∫ε·∇λ_i·∇λ_j·2πr dA = 2π·r̄·(planar element matrix), r̄ the centroid radius.
+        for (c, tri) in coeff.iter_mut().zip(&mesh.triangles) {
+            let r_bar = tri.iter().map(|&v| mesh.vertices[v].x).sum::<f64>() / 3.0;
+            *c *= 2.0 * std::f64::consts::PI * r_bar;
+        }
+    }
     let k = assemble_stiffness(mesh, &coeff)?;
     Ok((k, owner, conductor_vertices))
 }
@@ -205,7 +258,18 @@ fn setup(problem: &ElectrostaticProblem<'_>) -> Result<Setup> {
 /// Errors ([`Error::InvalidParameter`]): `voltages` not one finite value per conductor, the
 /// errors of [`capacitance_matrix`].
 pub fn potential(problem: &ElectrostaticProblem<'_>, voltages: &[f64]) -> Result<Vec<f64>> {
-    unobserved(1, |t| potential_tracked(problem, voltages, t))
+    unobserved(1, |t| potential_in(problem, voltages, false, t))
+}
+
+/// [`potential`] of the axisymmetric model (mesh x = r, y = z; module docs). E = −∇φ with
+/// E_r = −∂φ/∂r, E_z = −∂φ/∂z.
+///
+/// Errors: those of [`potential`] and of [`axisymmetric_capacitance_matrix`].
+pub fn axisymmetric_potential(
+    problem: &ElectrostaticProblem<'_>,
+    voltages: &[f64],
+) -> Result<Vec<f64>> {
+    unobserved(1, |t| potential_in(problem, voltages, true, t))
 }
 
 /// As [`potential`], reporting the CG iterations to `tracker`.
@@ -214,13 +278,22 @@ pub(crate) fn potential_tracked(
     voltages: &[f64],
     tracker: &mut Tracker<'_>,
 ) -> Result<Vec<f64>> {
+    potential_in(problem, voltages, false, tracker)
+}
+
+fn potential_in(
+    problem: &ElectrostaticProblem<'_>,
+    voltages: &[f64],
+    axisymmetric: bool,
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<f64>> {
     if voltages.len() != problem.conductors.len() || voltages.iter().any(|v| !v.is_finite()) {
         return Err(Error::InvalidParameter(format!(
             "need one finite voltage in V per conductor ({} conductors), got {voltages:?}",
             problem.conductors.len()
         )));
     }
-    let (k, owner, _) = setup(problem)?;
+    let (k, owner, _) = setup(problem, axisymmetric)?;
     let n = problem.mesh.vertices.len();
     let fixed: Vec<usize> = (0..n).filter(|&v| owner[v].is_some()).collect();
     let values: Vec<f64> = fixed

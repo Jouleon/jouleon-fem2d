@@ -1514,6 +1514,22 @@ impl BuiltModel {
     /// ground electrode.
     pub fn electrostatic_problem(&self) -> Result<ElectrostaticProblem<'_>> {
         self.require_planar("F4 electrostatics")?;
+        self.electrostatics()
+    }
+
+    /// The axisymmetric F4 problem, for
+    /// [`crate::electrostatics::axisymmetric_capacitance_matrix`] and
+    /// [`crate::electrostatics::axisymmetric_potential`]: non-ground electrodes are the
+    /// conductors (bodies of revolution), ground electrodes the 0 V reference.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): planar model, no non-ground electrode, no ground
+    /// electrode.
+    pub fn axisymmetric_electrostatic_problem(&self) -> Result<ElectrostaticProblem<'_>> {
+        self.require_axisymmetric("axisymmetric electrostatics")?;
+        self.electrostatics()
+    }
+
+    fn electrostatics(&self) -> Result<ElectrostaticProblem<'_>> {
         if self.conductor_electrodes.is_empty() {
             return invalid("F4 needs at least one electrode that is not ground".into());
         }
@@ -2028,6 +2044,33 @@ mod tests {
             "mesh": { "max_element_size": 2.5e-4 }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn electrostatics_follows_the_model_kind() {
+        // Cylindrical capacitor in the r–z plane: rod, dielectric, grounded shell (nested).
+        let model: CustomModel = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "model_kind": { "kind": "axisymmetric" },
+            "materials": [ { "name": "cu", "sigma": 5.8e7 }, { "name": "pe", "eps_r": 2.25 } ],
+            "shapes": [
+                { "name": "rod", "material": "cu", "type": "rectangle", "x0": 0.0, "y0": 0.0, "x1": 1e-3, "y1": 5e-3 },
+                { "name": "gap", "material": "pe", "type": "rectangle", "x0": 0.0, "y0": 0.0, "x1": 3e-3, "y1": 5e-3 },
+                { "name": "shell", "material": "cu", "type": "rectangle", "x0": 0.0, "y0": 0.0, "x1": 4e-3, "y1": 5e-3 }
+            ],
+            "electrodes": [
+                { "name": "core", "shapes": ["rod"], "voltage": 1.0 },
+                { "name": "gnd", "shapes": ["shell"], "ground": true }
+            ]
+        }))
+        .unwrap();
+        let b = model.build().unwrap();
+        assert!(b.axisymmetric_electrostatic_problem().is_ok());
+        let e = b.electrostatic_problem().unwrap_err();
+        assert!(e.to_string().contains("needs a planar model"), "{e}");
+        let planar = coax("stranded").build().unwrap();
+        let e = planar.axisymmetric_electrostatic_problem().unwrap_err();
+        assert!(e.to_string().contains("needs an axisymmetric model"), "{e}");
     }
 
     #[test]

@@ -48,8 +48,15 @@
 //! elements. A point on an edge between two groups is assigned to one of the two triangles;
 //! the returned region id says which side was evaluated.
 //!
-//! **Planar models only** for the field functions ([`probe_magnetostatic`], [`probe_eddy`],
-//! [`probe_electrostatic`]): B = (∂A_z/∂y, −∂A_z/∂x) and E = −∇φ in Cartesian coordinates.
+//! **Planar models** for [`probe_magnetostatic`], [`probe_eddy`] and [`probe_electrostatic`]:
+//! B = (∂A_z/∂y, −∂A_z/∂x) and E = −∇φ in Cartesian coordinates.
+//! [`probe_electrostatic_axisymmetric`] gives E = −(∂φ/∂r, ∂φ/∂z) of an axisymmetric model
+//! (x = r, y = z). The potential is even in r, so near the axis the fit uses the patch
+//! together with its mirror image at r = 0 ([`MeshProbe::with_axis_symmetry`]); without it the
+//! fit is one-sided at the axis, and E_r on the axis was off by 0.66 % of |E| at a mesh where
+//! the mirrored fit is within 0.1 % everywhere, axis included
+//! (`tests/axisymmetric_electrostatics.rs`). Near the axis φ and E converge more slowly than
+//! elsewhere, because the 2π·r weight makes the energy norm blind there.
 //!
 //! Reference: Z. Zhang, A. Naga, "A new finite element gradient recovery method:
 //! superconvergence property", SIAM J. Sci. Comput. 26 (2005), 1192–1213.
@@ -108,6 +115,9 @@ pub struct MeshProbe<'a> {
     vertex_start: Vec<usize>,
     /// Triangles incident to a vertex.
     vertex_triangles: Vec<usize>,
+    /// Axisymmetric field (x = r): the nodal values are even in r, and a fit near the axis
+    /// also uses the patch mirrored at r = 0 ([`MeshProbe::with_axis_symmetry`]).
+    axis_symmetry: bool,
 }
 
 fn invalid<T>(msg: String) -> Result<T> {
@@ -216,7 +226,18 @@ impl<'a> MeshProbe<'a> {
             cell_triangles,
             vertex_start,
             vertex_triangles,
+            axis_symmetry: false,
         })
+    }
+
+    /// The same probe for a field that is symmetric about the axis x = r = 0 of an
+    /// axisymmetric model (a scalar potential that is even in r, e.g. φ of axisymmetric
+    /// electrostatics). A recovery patch whose vertex lies closer to the axis than the patch
+    /// radius is fitted together with its mirror image at r = 0 (the same nodal values at
+    /// −r), so the recovered ∂/∂r vanishes on the axis and the fit is not one-sided there.
+    pub fn with_axis_symmetry(mut self) -> Self {
+        self.axis_symmetry = true;
+        self
     }
 
     /// Probe whose groups are the materials of the triangles: gradients are recovered inside
@@ -394,12 +415,22 @@ impl<'a> MeshProbe<'a> {
         if !(h > 0.0 && h.is_finite()) {
             return None;
         }
-        // Columns 1, ξ, η, ξ², ξη, η² in the scaled coordinates ξ = (x − x_v)/h.
-        let mut q: Vec<[f64; N]> = patch
+        // Rows: the patch vertices, and near the axis of an axisymmetric field also their
+        // mirror images at x = 0 (same nodal value; a vertex on the axis is its own image).
+        let mirror = self.axis_symmetry && c.x < h;
+        let rows: Vec<(usize, f64, f64)> = patch
             .iter()
-            .map(|&j| {
+            .flat_map(|&j| {
                 let p = self.mesh.vertices[j];
-                let (x, y) = ((p.x - c.x) / h, (p.y - c.y) / h);
+                let image = (mirror && p.x > 0.0).then_some((j, -p.x, p.y));
+                std::iter::once((j, p.x, p.y)).chain(image)
+            })
+            .collect();
+        // Columns 1, ξ, η, ξ², ξη, η² in the scaled coordinates ξ = (x − x_v)/h.
+        let mut q: Vec<[f64; N]> = rows
+            .iter()
+            .map(|&(_, px, py)| {
+                let (x, y) = ((px - c.x) / h, (py - c.y) / h);
                 [1.0, x, y, x * x, x * y, y * y]
             })
             .collect();
@@ -425,21 +456,26 @@ impl<'a> MeshProbe<'a> {
                 row[k] /= norm;
             }
         }
-        // Coefficients = R⁻¹·Qᵀ·u; the gradient at the vertex is (c_1, c_2)/h.
-        let weights = patch
-            .iter()
-            .zip(&q)
-            .map(|(&j, row)| {
-                let mut x = *row;
-                for i in (0..N).rev() {
-                    for k in i + 1..N {
-                        x[i] -= r[i][k] * x[k];
-                    }
-                    x[i] /= r[i][i];
+        // Coefficients = R⁻¹·Qᵀ·u; the gradient at the vertex is (c_1, c_2)/h. A mirrored row
+        // adds its weight to its vertex.
+        let mut weights: Vec<(usize, [f64; 2])> = Vec::with_capacity(patch.len());
+        for (&(j, _, _), row) in rows.iter().zip(&q) {
+            let mut x = *row;
+            for i in (0..N).rev() {
+                for k in i + 1..N {
+                    x[i] -= r[i][k] * x[k];
                 }
-                (j, [x[1] / h, x[2] / h])
-            })
-            .collect();
+                x[i] /= r[i][i];
+            }
+            let w = [x[1] / h, x[2] / h];
+            match weights.iter_mut().find(|(i, _)| *i == j) {
+                Some((_, acc)) => {
+                    acc[0] += w[0];
+                    acc[1] += w[1];
+                }
+                None => weights.push((j, w)),
+            }
+        }
         Some(weights)
     }
 
@@ -633,6 +669,33 @@ pub fn probe_electrostatic(
     if points.is_empty() {
         return Ok(Vec::new());
     }
+    electric_points(&electrostatic_probe(problem)?, phi, points)
+}
+
+/// [`probe_electrostatic`] of an axisymmetric solution (points and mesh x = r ≥ 0, y = z in
+/// m; `phi` from [`crate::electrostatics::axisymmetric_potential`]): E = (E_r, E_z) =
+/// −(∂φ/∂r, ∂φ/∂z) in V/m. Near the axis the fit uses the mirror image of the patch
+/// ([`MeshProbe::with_axis_symmetry`]), so E_r = 0 at a point on the axis.
+///
+/// Errors: those of [`probe_electrostatic`].
+pub fn probe_electrostatic_axisymmetric(
+    problem: &ElectrostaticProblem<'_>,
+    phi: &[f64],
+    points: &[Point2],
+) -> Result<Vec<ElectricProbe>> {
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+    electric_points(
+        &electrostatic_probe(problem)?.with_axis_symmetry(),
+        phi,
+        points,
+    )
+}
+
+/// The probe of an electrostatic problem: groups by dielectric material, conductors and
+/// ground in a group of their own.
+fn electrostatic_probe<'a>(problem: &ElectrostaticProblem<'a>) -> Result<MeshProbe<'a>> {
     let mesh = problem.mesh;
     if mesh.triangle_materials.len() != mesh.triangles.len()
         || mesh.triangle_regions.len() != mesh.triangles.len()
@@ -654,7 +717,7 @@ pub fn probe_electrostatic(
             }
         })
         .collect();
-    electric_points(&MeshProbe::new(mesh, groups)?, phi, points)
+    MeshProbe::new(mesh, groups)
 }
 
 /// φ and E at `points` (m) of the nodal potential `phi` (V) with the groups of `probe`.
