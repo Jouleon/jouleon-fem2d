@@ -31,6 +31,7 @@ use crate::field_map::{FieldMap, FieldMaps, FieldQuantity};
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::observe::{unobserved, Control, Observer, Tracker};
+use crate::probe::{probe_eddy, HarmonicMagneticProbe};
 
 /// Maximum number of uniform refinements in [`EddyCurrentModel::solve`] (each one multiplies
 /// the number of triangles by 4).
@@ -462,7 +463,12 @@ impl EddyCurrentModel {
         tracker: &mut Tracker<'_>,
     ) -> Result<EddyCurrentResult> {
         let s = self.solve_full_tracked(f, refinement, tracker)?;
-        Ok(EddyCurrentResult {
+        Ok(self.result_of(f, &s))
+    }
+
+    /// The terminal quantities of the full solution `s` at frequency `f` (Hz).
+    fn result_of(&self, f: f64, s: &EddyCurrentSolution) -> EddyCurrentResult {
+        EddyCurrentResult {
             f_hz: f,
             r_ohm_per_m: s.r_ohm_per_m,
             l_h_per_m: s.l_h_per_m,
@@ -470,7 +476,7 @@ impl EddyCurrentModel {
             delta_skin_m: skin_depth(f, self.sigma, self.mu_r),
             vertices: s.vertices,
             triangles: s.triangles,
-        })
+        }
     }
 
     /// The mesh of [`EddyCurrentModel::solve`] at frequency `f` (Hz) and `refinement` level.
@@ -523,6 +529,31 @@ impl EddyCurrentModel {
             },
             tracker,
         )
+    }
+
+    /// As [`EddyCurrentModel::solve`], plus Â_z and B̂ at `points` (m) of the same solve for
+    /// the loop current `current_peak` (A, peak amplitude, finite): [`probe_eddy`]. With 1 A
+    /// |B̂| is the coupling in T/A at the point.
+    ///
+    /// Errors: as [`EddyCurrentModel::solve`] and [`probe_eddy`] (a point outside the mesh).
+    pub fn solve_with_probe(
+        &self,
+        f: f64,
+        refinement: u32,
+        current_peak: f64,
+        points: &[Point2],
+    ) -> Result<(EddyCurrentResult, Vec<HarmonicMagneticProbe>)> {
+        let (mesh, d) = self.mesh_and_discretization(f, refinement)?;
+        let s = solve_eddy_current(&EddyCurrentProblem {
+            mesh: &mesh,
+            mu_r: &d.mu_r,
+            sigma: &d.sigma,
+            conductors: &d.conductors,
+            dirichlet: &d.dirichlet,
+            frequency: f,
+        })?;
+        let probes = probe_eddy(&mesh, &s.a, current_peak, points)?;
+        Ok((self.result_of(f, &s), probes))
     }
 
     /// Field map ([`crate::eddy::eddy_field_map`]) of the solution at frequency `f` (Hz) and

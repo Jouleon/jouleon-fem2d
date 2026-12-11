@@ -11,6 +11,7 @@ use crate::field_map::{electrostatic_field_map, FieldMap, FieldMaps, FieldQuanti
 use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId};
 use crate::mesh::{mesh_geometry, MeshOptions};
 use crate::observe::{Observer, Tracker};
+use crate::probe::{probe_electrostatic, ElectricProbe};
 
 /// A ready-to-solve electrostatic model (planar, per unit length).
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +88,30 @@ impl CapacitanceModel {
             Some(n) => map.decimate(n),
             None => Ok(map),
         }
+    }
+
+    /// φ and E at `points` (m) on the template mesh after `refinements` uniform refinements
+    /// (as [`CapacitanceModel::solve_refined`]) with conductor i at `voltages[i]` (V) and
+    /// ground at 0 V: [`probe_electrostatic`].
+    ///
+    /// Errors: as [`CapacitanceModel::solve_refined`], [`potential`] and
+    /// [`probe_electrostatic`] (a point outside the mesh).
+    pub fn probe(
+        &self,
+        refinements: u32,
+        voltages: &[f64],
+        points: &[Point2],
+    ) -> Result<Vec<ElectricProbe>> {
+        let mesh = mesh_geometry(&self.geometry, &self.mesh_options)?;
+        let mesh = super::refine_uniform_on_circles(&mesh, &self.circles, refinements)?;
+        let problem = ElectrostaticProblem {
+            mesh: &mesh,
+            eps_r: &self.eps_r,
+            conductors: &self.conductors,
+            ground: &self.ground,
+        };
+        let phi = potential(&problem, voltages)?;
+        probe_electrostatic(&problem, &phi, points)
     }
 
     /// As [`CapacitanceModel::field_map`] with a progress observer ([`crate::observe`], called inside the CG
