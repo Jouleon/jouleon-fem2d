@@ -46,6 +46,8 @@
 //!   axisymmetric) and F5 → F6 with window-averaged losses (V20-FEM-02).
 //! - [`bh`]: monotone B-H curves of non-linear magnetic materials; [`nonlinear`]: F2 with
 //!   B-H curves (damped Newton), flux linkage and L(I) tables (V20-FEM-01).
+//! - [`probe`]: field values at points, A_z and B (F2, F3), φ and E (F4), with a recovered
+//!   second-order gradient (polynomial preserving recovery).
 //! - [`observe`]: progress observer and cancellation (`*_observed` variants of the field
 //!   solves and of [`templates::rac_sweep`], BETA-FEM-01).
 //!
@@ -70,6 +72,7 @@ pub mod mesh;
 pub mod nonlinear;
 pub mod observe;
 pub mod poisson;
+pub mod probe;
 pub mod sparse;
 pub mod templates;
 pub mod thermal;

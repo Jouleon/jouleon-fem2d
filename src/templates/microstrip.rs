@@ -36,6 +36,7 @@ use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, 
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::observe::{unobserved, Control, Observer, Tracker};
 use crate::poisson::{assemble_stiffness, solve_dirichlet_tracked};
+use crate::probe::{electric_points, ElectricProbe, MeshProbe};
 use crate::sparse::{CgOptions, CsrMatrix};
 
 /// Speed of light in vacuum c0 in m/s (exact, SI defining constant).
@@ -418,6 +419,25 @@ impl MicrostripModel {
         let maps = self.maps(&mesh, phi, refinements, quantity, max_triangles)?;
         t.finish()?;
         Ok(maps)
+    }
+
+    /// φ and E at `points` (m, in the half model x ≥ 0) with the strip at `voltage` (V,
+    /// finite) after `refinements` uniform refinements ([`crate::probe`], gradients recovered
+    /// inside substrate and air separately). The field is unbounded at the strip edge
+    /// x = w/2; probe a few elements away from it.
+    ///
+    /// Errors: as [`MicrostripModel::field_map`], a point outside the half model
+    /// ([`Error::InvalidParameter`]).
+    pub fn probe(
+        &self,
+        refinements: u32,
+        voltage: f64,
+        points: &[Point2],
+    ) -> Result<Vec<ElectricProbe>> {
+        unobserved(1, |t| {
+            let (mesh, _, phi, _) = self.potential_at(refinements, voltage, t)?;
+            electric_points(&MeshProbe::by_material(&mesh)?, &phi, points)
+        })
     }
 
     /// As [`MicrostripModel::field_map_observed`], plus the Gauss's-law check
