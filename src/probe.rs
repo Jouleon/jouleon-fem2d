@@ -51,12 +51,12 @@
 //! **Planar models** for [`probe_magnetostatic`], [`probe_eddy`] and [`probe_electrostatic`]:
 //! B = (∂A_z/∂y, −∂A_z/∂x) and E = −∇φ in Cartesian coordinates.
 //! [`probe_electrostatic_axisymmetric`] gives E = −(∂φ/∂r, ∂φ/∂z) of an axisymmetric model
-//! (x = r, y = z). The potential is even in r, so near the axis the fit uses the patch
+//! (x = r, y = z). The potential is even in r, so a patch that reaches the axis is fitted
 //! together with its mirror image at r = 0 ([`MeshProbe::with_axis_symmetry`]); without it the
 //! fit is one-sided at the axis, and E_r on the axis was off by 0.66 % of |E| at a mesh where
 //! the mirrored fit is within 0.1 % everywhere, axis included
-//! (`tests/axisymmetric_electrostatics.rs`). Near the axis φ and E converge more slowly than
-//! elsewhere, because the 2π·r weight makes the energy norm blind there.
+//! (`tests/axisymmetric_electrostatics.rs`). Near the axis φ and E still converge at order h²,
+//! but with a larger error constant than elsewhere (the 2π·r weight is small there).
 //!
 //! Reference: Z. Zhang, A. Naga, "A new finite element gradient recovery method:
 //! superconvergence property", SIAM J. Sci. Comput. 26 (2005), 1192–1213.
@@ -232,9 +232,10 @@ impl<'a> MeshProbe<'a> {
 
     /// The same probe for a field that is symmetric about the axis x = r = 0 of an
     /// axisymmetric model (a scalar potential that is even in r, e.g. φ of axisymmetric
-    /// electrostatics). A recovery patch whose vertex lies closer to the axis than the patch
-    /// radius is fitted together with its mirror image at r = 0 (the same nodal values at
-    /// −r), so the recovered ∂/∂r vanishes on the axis and the fit is not one-sided there.
+    /// electrostatics). A recovery patch that reaches the axis (has a vertex at r = 0, so its
+    /// group touches the axis) is fitted together with its mirror image at r = 0 (the same
+    /// nodal values at −r), so the recovered ∂/∂r vanishes on the axis to rounding and the
+    /// fit is not one-sided there.
     pub fn with_axis_symmetry(mut self) -> Self {
         self.axis_symmetry = true;
         self
@@ -415,9 +416,12 @@ impl<'a> MeshProbe<'a> {
         if !(h > 0.0 && h.is_finite()) {
             return None;
         }
-        // Rows: the patch vertices, and near the axis of an axisymmetric field also their
-        // mirror images at x = 0 (same nodal value; a vertex on the axis is its own image).
-        let mirror = self.axis_symmetry && c.x < h;
+        // Rows: the patch vertices, and, when the patch reaches the axis of an axisymmetric
+        // field, also their mirror images at x = 0 (same nodal value; a vertex on the axis is
+        // its own image). The patch holds only vertices of its own group, so it reaches the
+        // axis only if its group does: a patch next to a thin conductor on the axis is not
+        // mirrored (its image would span the conductor, where φ has a kink).
+        let mirror = self.axis_symmetry && patch.iter().any(|&j| self.mesh.vertices[j].x == 0.0);
         let rows: Vec<(usize, f64, f64)> = patch
             .iter()
             .flat_map(|&j| {
@@ -674,8 +678,9 @@ pub fn probe_electrostatic(
 
 /// [`probe_electrostatic`] of an axisymmetric solution (points and mesh x = r ≥ 0, y = z in
 /// m; `phi` from [`crate::electrostatics::axisymmetric_potential`]): E = (E_r, E_z) =
-/// −(∂φ/∂r, ∂φ/∂z) in V/m. Near the axis the fit uses the mirror image of the patch
-/// ([`MeshProbe::with_axis_symmetry`]), so E_r = 0 at a point on the axis.
+/// −(∂φ/∂r, ∂φ/∂z) in V/m. A patch that reaches the axis is fitted together with its mirror
+/// image ([`MeshProbe::with_axis_symmetry`]); at a point on the axis (r = 0) E_r is set to 0,
+/// its value by symmetry.
 ///
 /// Errors: those of [`probe_electrostatic`].
 pub fn probe_electrostatic_axisymmetric(
@@ -686,11 +691,17 @@ pub fn probe_electrostatic_axisymmetric(
     if points.is_empty() {
         return Ok(Vec::new());
     }
-    electric_points(
+    let mut out = electric_points(
         &electrostatic_probe(problem)?.with_axis_symmetry(),
         phi,
         points,
-    )
+    )?;
+    // On the axis E_r vanishes by symmetry; the mirrored fit gives it to rounding only.
+    for p in out.iter_mut().filter(|p| p.point.x == 0.0) {
+        p.e_v_per_m[0] = 0.0;
+        p.e_abs_v_per_m = p.e_v_per_m[1].abs();
+    }
+    Ok(out)
 }
 
 /// The probe of an electrostatic problem: groups by dielectric material, conductors and

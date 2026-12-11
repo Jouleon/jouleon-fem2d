@@ -7,8 +7,9 @@
 //!   1/C = (1/a − 1/c)/(4π·ε1) + (1/c − 1/b)/(4π·ε2) (Gauss's law, E = Q/(4π·ε·ρ²));
 //! - the field between the spheres, E = V·a·b/((b − a)·ρ²) along the radius, for the point
 //!   values (Jackson, *Classical Electrodynamics*, 3rd ed., §1.13 and problem 1.6).
-//! - a parallel-plate capacitor with a guard ring, ε0·π·(R + g/2)²/d (Maxwell, *A Treatise on
-//!   Electricity and Magnetism*, §201), through the custom model.
+//! - a parallel-plate capacitor with a guard ring, ε0·π·R_eff²/d with Maxwell's gap
+//!   correction (*A Treatise on Electricity and Magnetism*, §201), through the custom model;
+//! - a thin rod on the axis, where the probe must not mirror its patches.
 //!
 //! The spheres are polygons with n segments per half circle; that replaces the sphere radius
 //! by a mean that is O((π/n)²) smaller, so the sphere cases leave a geometric error next to
@@ -126,7 +127,7 @@ fn problem<'a>(
 }
 
 /// Cylindrical capacitor a = 1 mm, b = 3 mm, L = 10 mm, ε_r = 4: C = 2π·ε·L/ln(b/a)
-/// = 2.0254 pF. The field varies like 1/r across the gap, so P1 is not exact: the error falls
+/// = 2.0256 pF. The field varies like 1/r across the gap, so P1 is not exact: the error falls
 /// with h² (ratio about 4 per halving of the element size; measured 3.7 and 4.3), and at the
 /// finest mesh it is 1.2e-4 (limit 2e-4). 2·W = C (energy and charge agree to solver
 /// rounding).
@@ -173,10 +174,10 @@ fn axisymmetric_weight_changes_the_result() {
     assert!((axi / planar - 1.0).abs() > 0.5);
 }
 
-/// Concentric spheres a = 10 mm, b = 20 mm, ε_r = 2.2: C = 4π·ε·a·b/(b − a) = 4.8953 pF.
+/// Concentric spheres a = 10 mm, b = 20 mm, ε_r = 2.2: C = 4π·ε·a·b/(b − a) = 4.8957 pF.
 ///
 /// The spheres are polygons with n = 512 segments per half circle; the chord error of the
-/// radius, (π/n)²/4 ≈ 1e-5, is far below the discretisation error. The error is positive (P1
+/// area-equivalent radius, (π/n)²/12 ≈ 3e-6, is far below the discretisation error. The error is positive (P1
 /// over-estimates C, the energy is an upper bound for fixed potentials) and falls with h²
 /// (measured 2.2e-3, 6.7e-4, 1.9e-4 for element areas 8e-7, 2e-7, 5e-8 m²; ratios 3.3, 3.5).
 /// Limits: every error > 0, ratio per step 2.8 … 5.5, finest error < 3e-4.
@@ -205,7 +206,7 @@ fn concentric_spheres_converge_to_the_closed_form() {
 
 /// Two dielectric shells in series: a = 10 mm, c = 14 mm (ε_r = 2), b = 20 mm (ε_r = 6):
 /// 1/C = (1/a − 1/c)/(4π·ε0·2) + (1/c − 1/b)/(4π·ε0·6). Same mesh as the finest single-shell
-/// case (n = 512, element area 5e-8 m²), limit 3e-4.
+/// case (n = 512, element area 5e-8 m²), limit 3e-4; measured 2.1e-4.
 #[test]
 fn layered_spheres_are_capacitances_in_series() {
     let (a, c_mid, b) = (10e-3, 14e-3, 20e-3);
@@ -223,12 +224,13 @@ fn layered_spheres_are_capacitances_in_series() {
 /// and five polar angles: both poles (on the axis, r = 0 exactly), 0.1 rad (next to the
 /// axis), 45° and the equator, so both E_r and E_z are tested.
 ///
-/// On the axis E_r must be exactly 0 (the axisymmetric probe mirrors the fit at r = 0).
+/// On the axis E_r must be 0 (the axisymmetric probe mirrors the fit at r = 0, which gives 0
+/// to rounding, and sets it to 0 for a point on the axis).
 /// Mesh n = 256, element area 5e-8 m². Limits: 2e-3 of |E| for both components and 0.5 mV
 /// for φ; measured 1.0e-3 (E_z at the south pole) and 2.7e-4 V (φ at the poles). Near the
-/// axis the 2π·r weight makes the energy norm blind, so φ and E converge more slowly there
-/// than elsewhere: at element area 2e-7 m² the pole errors were 1.3 mV and 4.1e-3, about
-/// four times larger (order h²). The plain planar probe on the axis point is off by
+/// axis the 2π·r weight is small, so the error constant of φ and E is larger there than
+/// elsewhere (the order stays h²): at element area 2e-7 m² the pole errors were 1.3 mV and
+/// 4.1e-3, about four times larger. The plain planar probe on the axis point is off by
 /// 6.6e-3 of |E| in E_r at this mesh, which the test also checks (limit > 2e-3), so it guards
 /// the mirroring.
 #[test]
@@ -309,19 +311,25 @@ fn negative_radius_is_rejected() {
 }
 
 /// Parallel-plate capacitor with a guard ring, drawn as a custom model in the r–z plane: disc
-/// R = 5 mm and guard ring (gap g = 0.1 mm, width about 3 mm) both at 1 V, d = 1 mm above a
-/// grounded plate, air. The guard keeps the field under the disc uniform, so the charge on the
-/// disc is ε0·π·R_eff²/d·V with the effective radius R + g/2 (half of the gap counts; Maxwell,
-/// *Treatise* §201). With the guard at the disc voltage that charge is (C_11 + C_12)·V of the
-/// Maxwell matrix, which also tests the mutual term (C_12 < 0).
+/// R = 5 mm, d = 1 mm above a grounded plate, guard ring (gap g = 0.1 mm, plates t = 0.5 mm
+/// thick, so the gap is a groove five gaps deep) and a lid over the disc, guard and lid both
+/// at the disc voltage, air. Guard and lid keep all field lines that reach the disc straight
+/// and parallel (the lid shields its back face from the fringe at the outer edge of the guard).
+/// With the guard at the disc voltage the disc charge is (C_11 + C_12)·V of the Maxwell matrix,
+/// which also tests the mutual term (C_12 < 0).
 ///
-/// Bounds: the charge lies between the bare disc (R) and the disc plus the whole gap (R + g),
-/// 2 % apart. Against R + g/2 the limit is 1e-3: Maxwell's correction to the half gap,
-/// (2d/π)·ln cosh(π·g/(4d)) ≈ 0.002 mm, is of second order in g/d and worth at most
-/// about 8e-4 in C; measured +3.7e-4 at
-/// this mesh (h = 0.1 mm) and +4e-5 at h = 0.05 mm.
+/// Expected value: Maxwell, *A Treatise on Electricity and Magnetism*, §201 (deep gap):
+/// C = ε0·π·R_eff²/d with R_eff² = (R² + R'²)/2 − (R'² − R²)/2·α/(d + α), R' = R + g,
+/// α = g·ln 2/π; that is 3.3e-4 below the naive half-gap value ε0·π·(R + g/2)²/d.
+///
+/// Mesh: the re-entrant corners at the gap make the energy converge at about order 1 here;
+/// measured against Maxwell +3.6e-4, +6.7e-5, −7.6e-5 at h = 0.1, 0.05, 0.025 mm, Richardson
+/// limit about −2.2e-4 (the rest of Maxwell's estimate, which drops terms of higher order in
+/// g/d). At h = 0.025 mm the limit is 2.5e-4 against Maxwell, and the result must lie at
+/// least 2e-4 below the naive half-gap value (measured 4.1e-4), so the test resolves the gap
+/// correction.
 #[test]
-fn guard_ring_capacitor_has_the_parallel_plate_value() {
+fn guard_ring_capacitor_has_maxwells_value() {
     use jouleon_fem2d::custom::CustomModel;
     let (r, g, d, t) = (5e-3, 0.1e-3, 1e-3, 0.5e-3);
     let rb = r + g + 4e-3;
@@ -330,29 +338,65 @@ fn guard_ring_capacitor_has_the_parallel_plate_value() {
         "model_kind": { "kind": "axisymmetric" },
         "materials": [ { "name": "cu", "sigma": 5.8e7 }, { "name": "air" } ],
         "shapes": [
-            { "name": "box", "material": "air", "type": "rectangle", "x0": 0.0, "y0": -t, "x1": rb, "y1": d + 3.0 * t },
+            { "name": "box", "material": "air", "type": "rectangle", "x0": 0.0, "y0": -t, "x1": rb, "y1": d + 4.0 * t },
             { "name": "ground", "material": "cu", "type": "rectangle", "x0": 0.0, "y0": -t, "x1": rb, "y1": 0.0 },
             { "name": "disc", "material": "cu", "type": "rectangle", "x0": 0.0, "y0": d, "x1": r, "y1": d + t },
-            { "name": "guard", "material": "cu", "type": "rectangle", "x0": r + g, "y0": d, "x1": rb - 1e-3, "y1": d + t }
+            { "name": "guard", "material": "cu", "type": "rectangle", "x0": r + g, "y0": d, "x1": rb - 1e-3, "y1": d + t },
+            { "name": "lid", "material": "cu", "type": "rectangle", "x0": 0.0, "y0": d + t + g, "x1": rb - 1e-3, "y1": d + 2.0 * t + g }
         ],
         "electrodes": [
             { "name": "disc", "shapes": ["disc"], "voltage": 1.0 },
-            { "name": "guard", "shapes": ["guard"], "voltage": 1.0 },
+            { "name": "guard", "shapes": ["guard", "lid"], "voltage": 1.0 },
             { "name": "gnd", "shapes": ["ground"], "ground": true }
         ],
-        "mesh": { "max_element_size": 0.1e-3 }
+        "mesh": { "max_element_size": 0.025e-3 }
     }))
     .unwrap();
     let built = model.build().unwrap();
     let c = axisymmetric_capacitance_matrix(&built.axisymmetric_electrostatic_problem().unwrap())
         .unwrap();
-    let plate = |radius: f64| EPSILON_0 * PI * radius * radius / d;
+    let r1 = r + g;
+    let alpha = g * 2f64.ln() / PI;
+    let r_eff2 = (r * r + r1 * r1) / 2.0 - (r1 * r1 - r * r) / 2.0 * alpha / (d + alpha);
+    let maxwell = EPSILON_0 * PI * r_eff2 / d;
     let c_eff = c.c[0][0] + c.c[0][1];
     assert!(c.c[0][1] < 0.0, "{:?}", c.c);
-    assert!(plate(r) < c_eff && c_eff < plate(r + g), "{c_eff}");
     assert!(
-        (c_eff / plate(r + g / 2.0) - 1.0).abs() < 1e-3,
+        (c_eff / maxwell - 1.0).abs() < 2.5e-4,
         "{}",
-        c_eff / plate(r + g / 2.0)
+        c_eff / maxwell - 1.0
     );
+    let half_gap = EPSILON_0 * PI * (r + g / 2.0).powi(2) / d;
+    assert!(c_eff / half_gap - 1.0 < -2e-4, "{}", c_eff / half_gap - 1.0);
+}
+
+/// A thin rod on the axis (a = 0.2 mm, b = 3 mm, smaller than the recovery patch): the
+/// dielectric does not reach the axis, so the axisymmetric probe must not mirror its patches
+/// (the image would span the rod, where φ has a kink; with mirroring E_r was off by about
+/// 55 % at r = 1.1·a … 1.5·a). It must give the same values as the plain probe, and E_r must
+/// approach V/(r·ln(b/a)) within the probe class of 2 % next to a curved conductor (measured
+/// at element area 2.5e-9 m²: −1.6 % at r = 1.1·a, below 1.5 % elsewhere).
+#[test]
+fn thin_rod_on_the_axis_is_not_mirrored() {
+    let (a, b, l): (f64, f64, f64) = (0.2e-3, 3e-3, 10e-3);
+    let mesh = cylinder_mesh(a, b, l, 2.5e-9);
+    let eps = [(MaterialId(1), 1.0)];
+    let rod = [vec![RegionId(0)]];
+    let p = problem(&mesh, &eps, &rod, &[RegionId(2)]);
+    let phi = axisymmetric_potential(&p, &[1.0]).unwrap();
+    let points: Vec<Point2> = [1.1, 1.25, 1.5, 2.0, 3.0, 5.0]
+        .iter()
+        .map(|&k| Point2::new(k * a, 5e-3))
+        .collect();
+    let axi = probe_electrostatic_axisymmetric(&p, &phi, &points).unwrap();
+    let plain = probe_electrostatic(&p, &phi, &points).unwrap();
+    for ((pt, x), y) in points.iter().zip(&axi).zip(&plain) {
+        assert_eq!(x.e_v_per_m, y.e_v_per_m, "{pt:?}");
+        let e = 1.0 / (pt.x * (b / a).ln());
+        assert!(
+            (x.e_v_per_m[0] / e - 1.0).abs() < 2e-2,
+            "{pt:?}: {:?}",
+            x.e_v_per_m
+        );
+    }
 }
