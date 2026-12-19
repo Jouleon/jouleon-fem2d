@@ -7,8 +7,8 @@ Pure Rust, no I/O; builds for Android and WASM.
 ## Licence
 
 AGPL-3.0-or-later, with a commercial licence available; see
-[LICENSING.md](https://github.com/lki1354/Jouleon/blob/main/LICENSING.md).
+[LICENSING.md](https://github.com/jouleon/jouleon/blob/main/LICENSING.md).
 
-Part of [Jouleon](https://github.com/lki1354/Jouleon), electro-thermal loss simulation for power
+Part of [Jouleon](https://github.com/jouleon/jouleon), electro-thermal loss simulation for power
 electronics. Units are SI throughout (V, A, W, Ω, H, F, J, s, Hz, K/W); temperatures are in °C at
 the API, temperature differences in K.
