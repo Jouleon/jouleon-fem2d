@@ -209,9 +209,12 @@ pub struct TransientFieldResult {
     /// empty for planar models.
     pub psi_wb_per_rad: Vec<f64>,
     /// Axisymmetric models: `ring_currents_a[k][j]` is the current in A (along +φ) of closed
-    /// ring k (a conducting region in no winding, in region order) at t_j; empty for planar
-    /// models (floating conductors there carry no net current).
+    /// ring k (a conducting region in no winding, in the order of [`Self::ring_regions`]) at
+    /// t_j; empty for planar models (floating conductors there carry no net current).
     pub ring_currents_a: Vec<Vec<f64>>,
+    /// Axisymmetric models: the mesh region of closed ring k of [`Self::ring_currents_a`]
+    /// (order of the first triangle of each region in the mesh); empty for planar models.
+    pub ring_regions: Vec<RegionId>,
     /// Number of mesh vertices.
     pub vertices: usize,
     /// Number of mesh triangles.
@@ -240,6 +243,8 @@ struct Assembly {
     ring_owner: Vec<Option<usize>>,
     /// c of every closed ring (free entries), S: ring current = −cᵀ·Δψ/h.
     ring_c: Vec<Vec<f64>>,
+    /// Mesh region of every closed ring.
+    rings: Vec<RegionId>,
     /// Volume measure of the stranded part per winding (planar: m², times l_z; axisymmetric:
     /// m³), for the loss density.
     stranded_measure: Vec<f64>,
@@ -654,6 +659,7 @@ fn assemble(p: &Spec<'_>, bh: &[(MaterialId, BhCurve)]) -> Result<Assembly> {
         },
         ring_owner,
         ring_c,
+        rings,
         stranded_measure,
         triangles: mesh.triangles.clone(),
         elements,
@@ -1092,6 +1098,7 @@ impl<'a> FieldCircuitDevice<'a> {
                 Vec::new()
             },
             ring_currents_a: vec![vec![0.0]; asm.ring_c.len()],
+            ring_regions: asm.rings.clone(),
             vertices: asm.nv,
             triangles: nt,
             pcg_solves: 0,

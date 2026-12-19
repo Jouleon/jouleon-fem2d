@@ -247,6 +247,8 @@ fn closed_ring_carries_the_induced_current() {
     .unwrap();
     let rec = drive(&mut dev, h, &currents).unwrap();
     assert_eq!(rec.ring_currents_a.len(), 1);
+    // The ring is the copper layer at..bt (region 4 of the grid).
+    assert_eq!(rec.ring_regions, vec![RegionId(4)]);
     let ring = &rec.ring_currents_a[0];
     let i_inf = m * k / r_t;
     // Tolerance 1 %: the closed form is the thin-ring lumped model (L_t from the flux
