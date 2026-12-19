@@ -1,6 +1,6 @@
 # jouleon-fem2d – agent notes
 
-Owner role: `fem2d` · Full instructions: [docs/agents/implementation/fem2d.md](../../docs/agents/implementation/fem2d.md)
+Owner role: `fem2d` · Full instructions: [docs/agents/implementation/fem2d.md](https://github.com/jouleon/jouleon/blob/main/docs/agents/implementation/fem2d.md)
 
 - 2D finite-element field solver (planar and axisymmetric): geometry, mesh, later assembly,
   solve and post-processing. Physics lives here and in `jouleon-core` only.
@@ -9,6 +9,6 @@ Owner role: `fem2d` · Full instructions: [docs/agents/implementation/fem2d.md](
 - Pure Rust only: meshing uses `spade` (MIT/Apache-2.0). No Triangle, no linked Gmsh/GetDP/Elmer.
 - Every extraction function gets a closed-form check and a mesh convergence test.
 - Errors via `jouleon_core::Error`; never panic on user geometry.
-- Check: `scripts/check.sh --quick -p jouleon-fem2d`, then `scripts/check.sh`.
+- Check: `scripts/check.sh` (fmt, clippy, tests, Android and WASM build check).
 
-Repository-wide rules: [AGENTS.md](../../AGENTS.md).
+Repository-wide rules: [AGENTS.md](https://github.com/jouleon/jouleon/blob/main/AGENTS.md).

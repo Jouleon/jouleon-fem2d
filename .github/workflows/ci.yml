@@ -1,0 +1,32 @@
+# CI of jouleon-fem2d (from jouleon-ci templates/ci.yml). Shared workflows pinned to the moving
+# major tag v1 of jouleon/jouleon-ci.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    uses: jouleon/jouleon-ci/.github/workflows/rust.yml@v1
+    with:
+      # Windows only on main, manual runs and PRs labelled ci:full.
+      os: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]' }}
+  targets:
+    uses: jouleon/jouleon-ci/.github/workflows/targets.yml@v1
+  msrv:
+    uses: jouleon/jouleon-ci/.github/workflows/msrv.yml@v1
+    with:
+      toolchain: "1.95"
+  deny:
+    uses: jouleon/jouleon-ci/.github/workflows/deny.yml@v1

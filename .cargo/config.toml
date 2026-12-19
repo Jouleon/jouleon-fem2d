@@ -1,0 +1,4 @@
+# Keep `cargo update` from picking dependency versions that need a newer Rust than the
+# workspace rust-version (MSRV, checked in CI). Example: uuid 1.29 needs 1.89.
+[resolver]
+incompatible-rust-versions = "fallback"

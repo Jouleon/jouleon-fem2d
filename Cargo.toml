@@ -1,27 +1,31 @@
 [package]
 name = "jouleon-fem2d"
 description = "Jouleon 2D finite-element field solver: geometry, meshing (pure Rust, no I/O)"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+version = "3.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/jouleon/jouleon-fem2d"
+homepage = "https://github.com/jouleon/jouleon"
+rust-version = "1.95"
 readme = "README.md"
 keywords = ["fem", "finite-element", "electromagnetics", "meshing", "eddy-current"]
 categories = ["science", "simulation", "mathematics"]
 
 [dependencies]
-jouleon-core = { workspace = true }
+# Git tag of the public repo (stage A of the multi-repo plan); the `version` makes the switch
+# to crates.io (stage B) a one-line change. Local work across repos: `[patch]` written by
+# `scripts/workspace.sh` in the umbrella repo jouleon/jouleon.
+jouleon-core = { git = "https://github.com/jouleon/jouleon-core", tag = "v3.0.0", version = "3.0.0" }
 spade = { version = "2.15", default-features = false }
 # Complex phasors (F3 time harmonic). MIT OR Apache-2.0, pure Rust, only depends on
-# num-traits (already in the lock file); builds for mobile and wasm32.
+# num-traits; builds for mobile and wasm32.
 num-complex = { version = "0.4", default-features = false, features = ["std"] }
 # Serializable free-geometry model description (custom::CustomModel, V12-FEM-03).
-# MIT OR Apache-2.0, pure Rust, already a workspace dependency (jouleon-core uses it).
-serde = { workspace = true }
+# MIT OR Apache-2.0, pure Rust (jouleon-core uses it too).
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 # Randomized polygon tests. MIT OR Apache-2.0, same configuration as in jouleon-core.
 proptest = { version = "1.8", default-features = false, features = ["std"] }
-# JSON round trip of custom::CustomModel in tests. MIT OR Apache-2.0, workspace dependency.
-serde_json = { workspace = true }
+# JSON round trip of custom::CustomModel in tests. MIT OR Apache-2.0.
+serde_json = "1"
