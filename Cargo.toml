@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["fem", "finite-element", "electromagnetics", "meshing", "eddy-current"]
+categories = ["science", "simulation", "mathematics"]
 
 [dependencies]
 jouleon-core = { workspace = true }
