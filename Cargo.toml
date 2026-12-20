@@ -1,7 +1,7 @@
 [package]
 name = "jouleon-fem2d"
 description = "Jouleon 2D finite-element field solver: geometry, meshing (pure Rust, no I/O)"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/jouleon/jouleon-fem2d"
@@ -15,7 +15,7 @@ categories = ["science", "simulation", "mathematics"]
 # Git tag of the public repo (stage A of the multi-repo plan); the `version` makes the switch
 # to crates.io (stage B) a one-line change. Local work across repos: `[patch]` written by
 # `scripts/workspace.sh` in the umbrella repo jouleon/jouleon.
-jouleon-core = { git = "https://github.com/jouleon/jouleon-core", tag = "v3.0.0", version = "3.0.0" }
+jouleon-core = { git = "https://github.com/jouleon/jouleon-core", tag = "v3.1.0", version = "3.1.0" }
 spade = { version = "2.15", default-features = false }
 # Complex phasors (F3 time harmonic). MIT OR Apache-2.0, pure Rust, only depends on
 # num-traits; builds for mobile and wasm32.
