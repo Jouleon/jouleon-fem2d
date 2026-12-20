@@ -1,0 +1,67 @@
+# cargo-deny configuration (task P0-INT-01). Run locally with `cargo deny check`
+# (install: `cargo install cargo-deny --locked`); CI runs it in the `deny` job.
+# Format: cargo-deny 0.16+ ("version = 2" sections). Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Check every workspace member (including jouleon-py) with all features, for all targets.
+# No `targets` filter on purpose: a dependency that is only pulled in on one platform
+# (Android, iOS, Windows, WASM) is still linked into a shipped product.
+all-features = true
+
+[licenses]
+version = 2
+# AGENTS.md rule 8: only permissive licences. Everything not listed here fails the check,
+# in particular GPL, LGPL and AGPL. An SPDX OR-expression passes when at least one option is
+# allowed (e.g. r-efi "MIT OR Apache-2.0 OR LGPL-2.1-or-later" is used under MIT/Apache-2.0).
+# AND-expressions need every part allowed. Adding a licence here is a contract change:
+# justify it in the PR.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    # Unicode data tables (unicode-ident): permissive, no copyleft.
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+# Jouleon's own crates are AGPL-3.0-or-later (dual licence, LICENSING.md). The licence is allowed
+# only for them, so a copyleft dependency still fails the check.
+exceptions = [
+    { crate = "jouleon-core", allow = ["AGPL-3.0-or-later"] },
+    { crate = "jouleon-fem2d", allow = ["AGPL-3.0-or-later"] },
+]
+
+[advisories]
+version = 2
+# RustSec advisory database. Vulnerabilities fail the check (default). Unmaintained crates
+# are reported for direct dependencies only; yanked versions fail.
+unmaintained = "workspace"
+yanked = "deny"
+# Ignored advisories need a reason and a task id:
+# ignore = [{ id = "RUSTSEC-0000-0000", reason = "P?-???-??: why it does not apply" }]
+ignore = []
+
+[bans]
+# Duplicate versions are common transitively (e.g. syn 2/3); report, do not block.
+multiple-versions = "warn"
+# `*` version requirements. "warn" for now: the internal path dependencies
+# (`jouleon-* = { workspace = true }`) have no version, and `allow-wildcard-paths` only exempts
+# crates with `publish = false`. Switch to "deny" once the workspace marks its crates
+# `publish = false` or gives the path dependencies a version (follow-up to P0-INT-01).
+wildcards = "warn"
+allow-wildcard-paths = true
+deny = []
+
+[sources]
+# Only crates.io. Git or other registries need an explicit entry here (contract change).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+# Jouleon building blocks are Git dependencies on tags of the public repos (stage A).
+[sources.allow-org]
+github = ["jouleon"]

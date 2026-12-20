@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to `jouleon-fem2d` are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [3.0.0] - 2026-12-19
+
+### Changed
+
+- Moved out of the Jouleon monorepo into its own repository `jouleon/jouleon-fem2d`, with its full
+  history (multi-repo split, step R3, jouleon/jouleon#322). The code equals `jouleon-fem2d` 2.17.1
+  of the monorepo (main fa8a84a); the major version marks the new way the crate is obtained (Git
+  tag of this repo instead of a path in the monorepo).

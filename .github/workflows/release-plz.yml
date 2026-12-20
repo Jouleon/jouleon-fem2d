@@ -1,0 +1,84 @@
+# Release PR and Git tag through release-plz (see release-plz.toml). After a tag, the umbrella
+# repo jouleon/jouleon gets a repository_dispatch and opens a bump PR (workflow bump.yml there).
+name: release-plz
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag and GitHub release
+    if: github.repository_owner == 'jouleon' || github.repository_owner == 'Jouleon'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      releases: ${{ steps.release.outputs.releases }}
+      created: ${{ steps.release.outputs.releases_created }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - id: release
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-pr:
+    name: Release PR
+    if: github.repository_owner == 'jouleon' || github.repository_owner == 'Jouleon'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  notify:
+    name: Notify the umbrella repo
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # Needs the secret JOULEON_DISPATCH_TOKEN (fine-grained, jouleon/jouleon: Contents
+      # read and write); without it the umbrella's weekly bump run picks the tag up.
+      - name: repository_dispatch to jouleon/jouleon
+        env:
+          TOKEN: ${{ secrets.JOULEON_DISPATCH_TOKEN }}
+          RELEASES: ${{ needs.release.outputs.releases }}
+        run: |
+          if [[ -z "$TOKEN" ]]; then
+            echo "JOULEON_DISPATCH_TOKEN not set; the umbrella's scheduled bump run will pick the tag up."
+            exit 0
+          fi
+          payload=$(jq -c --arg repo "${GITHUB_REPOSITORY#*/}" \
+            '{event_type: "crate-released", client_payload: {repo: $repo, releases: .}}' <<<"$RELEASES")
+          curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/jouleon/jouleon/dispatches -d "$payload"

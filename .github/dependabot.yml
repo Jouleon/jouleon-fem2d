@@ -1,0 +1,20 @@
+# Dependabot version updates (from jouleon-ci templates/dependabot.yml).
+# Weekly and grouped, so few PRs reach CI. Security updates come separately (repo-settings.sh).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,9 @@
+# release-plz (MIT OR Apache-2.0): keeps CHANGELOG.md, opens the release PR with the SemVer bump
+# and sets the Git tag vX.Y.Z after its merge. Stage A of the multi-repo plan: Git tags only,
+# no crates.io until the licence tasks jouleon/jouleon#256–#261 are done (git_only skips
+# `cargo publish`). Without a tag yet, the current version (3.0.0) is the initial release.
+[workspace]
+git_only = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+semver_check = true
