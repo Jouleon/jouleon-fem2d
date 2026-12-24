@@ -4,6 +4,13 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.4] - 2026-12-24
+
+### Changed
+
+- Pin jouleon-core 3.4.0 (detailed transient for real switching edges), so that every repository
+  above links one jouleon-core. No code change.
+
 ## [3.0.3] - 2026-12-24
 
 ### Changed
