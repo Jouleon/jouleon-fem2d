@@ -69,15 +69,15 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jouleon-core"
-version = "3.1.0"
-source = "git+https://github.com/jouleon/jouleon-core?tag=v3.1.0#41cad59bf6b3533013de567cdd79fdc50c99c3bb"
+version = "3.2.0"
+source = "git+https://github.com/jouleon/jouleon-core?tag=v3.2.0#1da4567a5e24f294cbefd1ef5796f706e4a1fba3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "jouleon-fem2d"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "jouleon-core",
  "num-complex",
