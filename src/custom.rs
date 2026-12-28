@@ -1528,6 +1528,11 @@ impl BuiltModel {
         current_peak: f64,
     ) -> Result<StrayField> {
         self.require_coils()?;
+        if !(current_peak.is_finite() && current_peak != 0.0) {
+            return invalid(format!(
+                "the current must be finite and not 0 A, got {current_peak}"
+            ));
+        }
         let k = coil.map_or(Ok(0), |name| self.coil_index(name))?;
         let mut currents = vec![0.0; self.coils.len()];
         let mesh = self.mesh.clone();
