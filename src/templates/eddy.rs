@@ -32,6 +32,7 @@ use crate::geometry::{Geometry, MaterialId, ModelKind, Point2, Polygon, Region, 
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::observe::{unobserved, Control, Observer, Tracker};
 use crate::probe::{probe_eddy, HarmonicMagneticProbe};
+use crate::stray::StrayField;
 
 /// Maximum number of uniform refinements in [`EddyCurrentModel::solve`] (each one multiplies
 /// the number of triangles by 4).
@@ -51,6 +52,7 @@ enum Kind {
     TwoWire { a: f64, d: f64 },
     Foil { m: usize, d: f64, g: f64, w: f64 },
     Busbar { w: f64, t: f64, rr: f64 },
+    BusbarPair { w: f64, t: f64, g: f64 },
 }
 
 /// A parametric time-harmonic model; [`EddyCurrentModel::solve`] meshes it for each frequency
@@ -375,38 +377,14 @@ impl EddyCurrentModel {
             }
             Kind::Busbar { w, t, rr } => {
                 let h_c = w.min(t) / (8.0 * fin);
-                let hs = h_s(h_c);
-                let half = 0.5 * w.min(t);
-                // Depths of the inner rectangles below the surface, graded from it.
-                let mut depths = vec![0.0];
-                depths.extend(
-                    rings(0.0, half, hs, h_c, false)?
-                        .into_iter()
-                        .map(|r| half - r.0),
-                );
-                let sp = line_spacings(&depths);
-                let rect = |k: usize| -> Result<Polygon> {
-                    rectangle_points(0.5 * w - depths[k], 0.5 * t - depths[k], sp[k])
-                };
-                let mut regions = Vec::new();
-                let mut cond = Vec::new();
-                let mut id = 0u32;
-                for k in 0..depths.len() {
-                    let mut r = Region::new(RegionId(id), COPPER, rect(k)?);
-                    if k + 1 < depths.len() {
-                        r = r.with_hole(rect(k + 1)?);
-                    }
-                    regions.push(r);
-                    cond.push(RegionId(id));
-                    id += 1;
-                }
                 let o = Point2::new(0.0, 0.0);
+                let mut ids = 0..;
+                let (mut regions, cond, surface) = graded_bar(&mut ids, o, w, t, h_s(h_c), h_c)?;
                 let hd = 0.5 * w.hypot(t);
                 let r1 = BUSBAR_NEAR_AIR * hd;
                 let near = Polygon::circle(o, r1, n_circle)?;
-                regions.push(Region::new(RegionId(id), AIR, near.clone()).with_hole(rect(0)?));
-                id += 1;
-                let mut ids = id..;
+                let id = RegionId(ids.next().unwrap_or(0));
+                regions.push(Region::new(id, AIR, near.clone()).with_hole(surface));
                 let (air, air_id) = air_shells(&mut ids, o, r1, near, rr, n_circle, fin)?;
                 regions.extend(air);
                 Ok(EddyDiscretization {
@@ -419,6 +397,37 @@ impl EddyCurrentModel {
                     }],
                     dirichlet: DirichletBoundary::Regions(vec![RegionId(air_id)]),
                     mesh_options: mesh_options((rr - hd) / (8.0 * fin)),
+                    circles: vec![(o, rr, n_circle)],
+                })
+            }
+            Kind::BusbarPair { w, t, g } => {
+                let h_c = w.min(t) / (8.0 * fin);
+                // At least two elements across the gap.
+                let hs = h_s(h_c).min(0.5 * g / fin.max(1.0));
+                let y = 0.5 * (t + g);
+                let mut ids = 0..;
+                let (mut regions, c1, o1) =
+                    graded_bar(&mut ids, Point2::new(0.0, y), w, t, hs, h_c)?;
+                let (r2, c2, o2) = graded_bar(&mut ids, Point2::new(0.0, -y), w, t, hs, h_c)?;
+                regions.extend(r2);
+                let o = Point2::new(0.0, 0.0);
+                let hd = 0.5 * w.hypot(2.0 * t + g);
+                let r1 = BUSBAR_NEAR_AIR * hd;
+                let rr = BUSBAR_PAIR_DOMAIN * hd;
+                let near = Polygon::circle(o, r1, n_circle)?;
+                let id = RegionId(ids.next().unwrap_or(0));
+                let air = Region::new(id, AIR, near.clone());
+                regions.push(air.with_hole(o1).with_hole(o2));
+                let (air, air_id) = air_shells(&mut ids, o, r1, near, rr, n_circle, fin)?;
+                regions.extend(air);
+                let conductor = |regions, positive| EddyConductor { regions, positive };
+                Ok(EddyDiscretization {
+                    geometry: Geometry::new(PLANAR, regions)?,
+                    mu_r,
+                    sigma,
+                    conductors: vec![conductor(c1, true), conductor(c2, false)],
+                    dirichlet: DirichletBoundary::Regions(vec![RegionId(air_id)]),
+                    mesh_options: mesh_options(rr / (16.0 * fin)),
                     circles: vec![(o, rr, n_circle)],
                 })
             }
@@ -554,6 +563,23 @@ impl EddyCurrentModel {
         })?;
         let probes = probe_eddy(&mesh, &s.a, current_peak, points)?;
         Ok((self.result_of(f, &s), probes))
+    }
+
+    /// The field around the conductors for the loop current `current_peak` (A, peak amplitude), at
+    /// `f` (Hz) and `refinement` as in [`EddyCurrentModel::solve`].
+    ///
+    /// Errors: as [`EddyCurrentModel::solve`] and [`StrayField::new`].
+    pub fn stray_field(&self, f: f64, refinement: u32, current_peak: f64) -> Result<StrayField> {
+        let (mesh, d) = self.mesh_and_discretization(f, refinement)?;
+        let s = solve_eddy_current(&EddyCurrentProblem {
+            mesh: &mesh,
+            mu_r: &d.mu_r,
+            sigma: &d.sigma,
+            conductors: &d.conductors,
+            dirichlet: &d.dirichlet,
+            frequency: f,
+        })?;
+        StrayField::new(mesh, s.a, f, current_peak)
     }
 
     /// Field map ([`crate::eddy::eddy_field_map`]) of the solution at frequency `f` (Hz) and
@@ -743,13 +769,45 @@ fn strip(y_lo: f64, s_lo: f64, y_hi: f64, s_hi: f64, w: f64) -> Result<Polygon> 
     Polygon::new(v)
 }
 
-/// Rectangle |x| ≤ hx, |y| ≤ hy (m) with points at spacing at most `s` (m) on its edges.
-fn rectangle_points(hx: f64, hy: f64, s: f64) -> Result<Polygon> {
+/// Solid bar `w` × `t` (m) around `c`, graded below its whole surface with concentric rectangles: the
+/// layers grow from `h_s` (m) to `h_c` (m). Returns the regions (ids from `ids`), the region ids of the
+/// conductor and its surface (the hole of the surrounding region).
+fn graded_bar(
+    ids: &mut std::ops::RangeFrom<u32>,
+    c: Point2,
+    w: f64,
+    t: f64,
+    h_s: f64,
+    h_c: f64,
+) -> Result<(Vec<Region>, Vec<RegionId>, Polygon)> {
+    let half = 0.5 * w.min(t);
+    // Depths of the inner rectangles below the surface, graded from it.
+    let mut depths = vec![0.0];
+    let inner = rings(0.0, half, h_s, h_c, false)?;
+    depths.extend(inner.into_iter().map(|r| half - r.0));
+    let sp = line_spacings(&depths);
+    let rect = |k: usize| rectangle_points(c, 0.5 * w - depths[k], 0.5 * t - depths[k], sp[k]);
+    let mut regions = Vec::new();
+    let mut cond = Vec::new();
+    for k in 0..depths.len() {
+        let id = RegionId(ids.next().unwrap_or(0));
+        let mut r = Region::new(id, COPPER, rect(k)?);
+        if k + 1 < depths.len() {
+            r = r.with_hole(rect(k + 1)?);
+        }
+        regions.push(r);
+        cond.push(id);
+    }
+    Ok((regions, cond, rect(0)?))
+}
+
+/// Rectangle |x − c_x| ≤ hx, |y − c_y| ≤ hy (m) with points at spacing at most `s` (m) on its edges.
+fn rectangle_points(c: Point2, hx: f64, hy: f64, s: f64) -> Result<Polygon> {
     let corners = [
-        Point2::new(-hx, -hy),
-        Point2::new(hx, -hy),
-        Point2::new(hx, hy),
-        Point2::new(-hx, hy),
+        Point2::new(c.x - hx, c.y - hy),
+        Point2::new(c.x + hx, c.y - hy),
+        Point2::new(c.x + hx, c.y + hy),
+        Point2::new(c.x - hx, c.y + hy),
     ];
     let mut v = Vec::new();
     for k in 0..4 {
@@ -763,6 +821,10 @@ fn rectangle_points(hx: f64, hy: f64, s: f64) -> Result<Polygon> {
     }
     Polygon::new(v)
 }
+
+/// Outer domain radius of the busbar pair in units of its half-diagonal: at the distance r the boundary
+/// changes the stray field by about (r/R)², 1 % at 20 half-diagonals.
+pub const BUSBAR_PAIR_DOMAIN: f64 = 200.0;
 
 /// Outer domain radius of the two-wire template in units of the centre distance.
 pub const TWO_WIRE_DOMAIN: f64 = 40.0;
@@ -1112,6 +1174,41 @@ pub fn busbar(
             w: width,
             t: thickness,
             rr: r_return,
+        },
+        sigma,
+        mu_r,
+        fineness,
+    )
+}
+
+/// Two equal busbars `width` × `thickness` (m, width along x) that face each other across the `gap` (m)
+/// in y, currents +I (upper bar, y > 0) and −I (lower bar), in open space truncated by A = 0 on a circle
+/// of [`BUSBAR_PAIR_DOMAIN`] half-diagonals. A width below the thickness gives bars side by side. Both
+/// bars are graded by δ below their surfaces. Result: loop R' and L' of both bars; the field outside is
+/// the subject of [`crate::stray`]. Material and fineness as for [`round_wire`].
+///
+/// Closed forms at DC: R' = 2/(σ·w·t); L' = μ0/π·ln(g_12/g_11) with the geometric mean distances
+/// between the bars and of a bar from itself (Grover, *Inductance Calculations*, 1946, ch. 3). For
+/// w ≫ gap + thickness, L' → μ0·(gap + 2·t/3)/w.
+///
+/// Errors ([`Error::InvalidParameter`]): a dimension not finite and > 0, σ, μ_r or fineness out of
+/// range.
+pub fn busbar_pair(
+    width: f64,
+    thickness: f64,
+    gap: f64,
+    sigma: f64,
+    mu_r: f64,
+    fineness: f64,
+) -> Result<EddyCurrentModel> {
+    positive(width, "width in m")?;
+    positive(thickness, "thickness in m")?;
+    positive(gap, "gap in m")?;
+    EddyCurrentModel::new(
+        Kind::BusbarPair {
+            w: width,
+            t: thickness,
+            g: gap,
         },
         sigma,
         mu_r,

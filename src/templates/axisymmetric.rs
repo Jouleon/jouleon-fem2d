@@ -26,11 +26,13 @@ use jouleon_core::{Error, Result};
 
 use super::positive;
 use crate::axisymmetric::{
-    axisymmetric_inductance_matrix, AxisymmetricInductance, AxisymmetricProblem,
+    axisymmetric_flux_function, axisymmetric_inductance_matrix, AxisymmetricInductance,
+    AxisymmetricProblem,
 };
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::magnetostatics::{Coil, CoilPart};
 use crate::mesh::Mesh;
+use crate::stray::StrayField;
 
 /// Ratio of the truncation-box size (inscribed half-size) to the largest coil-corner
 /// distance D from the model centre (dimensionless); see the module docs for the estimate.
@@ -101,6 +103,31 @@ impl AxisymmetricInductanceModel {
             coils: &self.coils,
             dirichlet: &self.dirichlet,
         })
+    }
+
+    /// The field around the coils for the current `current_peak` (A, peak amplitude) in all coils, one
+    /// after the other in series, at `frequency` (Hz, for the induced voltages; the windings are
+    /// stranded, without eddy currents). `refinements` as in
+    /// [`AxisymmetricInductanceModel::solve_refined`]. The elements grow with the distance from the
+    /// coils: some coil radii away B is about 10 % to 30 % off without a refinement, 1 % to 5 % with one
+    /// and 1 % with two; fluxes and voltages are good to 1 % without one.
+    ///
+    /// Errors: as [`AxisymmetricInductanceModel::solve_refined`] and [`StrayField::axisymmetric`].
+    pub fn stray_field(
+        &self,
+        frequency: f64,
+        refinements: u32,
+        current_peak: f64,
+    ) -> Result<StrayField> {
+        let mesh = super::refine_uniform_on_circles(&self.mesh, &[], refinements)?;
+        let problem = AxisymmetricProblem {
+            mesh: &mesh,
+            mu_r: &self.mu_r,
+            coils: &self.coils,
+            dirichlet: &self.dirichlet,
+        };
+        let psi = axisymmetric_flux_function(&problem, &vec![1.0; self.coils.len()])?;
+        StrayField::axisymmetric(mesh, &psi, frequency, current_peak)
     }
 }
 
