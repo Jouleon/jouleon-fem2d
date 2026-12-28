@@ -697,17 +697,7 @@ pub fn rac_sweep_observed(
     refinement: u32,
     observer: Observer<'_>,
 ) -> Result<Vec<RacPoint>> {
-    if freqs.is_empty() || freqs.len() > MAX_SWEEP_POINTS {
-        return Err(Error::InvalidParameter(format!(
-            "rac_sweep needs 1 to {MAX_SWEEP_POINTS} frequencies, got {}",
-            freqs.len()
-        )));
-    }
-    if let Some(f) = freqs.iter().find(|&&f| !(f >= 0.0 && f.is_finite())) {
-        return Err(Error::InvalidParameter(format!(
-            "frequency must be finite and >= 0 Hz, got {f}"
-        )));
-    }
+    check_sweep(freqs)?;
     let mut t = Tracker::new(observer, freqs.len() + 1);
     t.begin_step(0)?;
     let dc = model.solve_tracked(0.0, refinement, &mut t)?;
@@ -721,17 +711,70 @@ pub fn rac_sweep_observed(
             } else {
                 model.solve_tracked(f, refinement, &mut t)?
             };
-            Ok(RacPoint {
-                f_hz: f,
-                r_ac_ohm_per_m: r.r_ohm_per_m,
-                l_ac_h_per_m: r.l_h_per_m,
-                f_r: r.r_ohm_per_m / dc.r_ohm_per_m,
-                delta_skin_m: r.delta_skin_m,
-            })
+            Ok(rac_point(f, &r, &dc))
         })
         .collect::<Result<Vec<_>>>()?;
     t.finish()?;
     Ok(points)
+}
+
+/// [`rac_sweep`] with the solves left to the caller, who may run them side by side: `solve_all`
+/// gets the frequencies to solve in Hz (0 first, then the positive ones of `freqs` in their order) and
+/// returns the result of [`EddyCurrentModel::solve`] for each of them in the same order.
+///
+/// Errors: those of [`rac_sweep`] for `freqs`; [`Error::InvalidParameter`] when `solve_all` returns
+/// another number of results; the errors of `solve_all`.
+pub fn rac_sweep_with(
+    freqs: &[f64],
+    solve_all: impl FnOnce(&[f64]) -> Result<Vec<EddyCurrentResult>>,
+) -> Result<Vec<RacPoint>> {
+    check_sweep(freqs)?;
+    let mut needed = vec![0.0];
+    needed.extend(freqs.iter().filter(|&&f| f > 0.0));
+    let solved = solve_all(&needed)?;
+    let (Some((dc, mut rest)), true) = (solved.split_first(), solved.len() == needed.len()) else {
+        return Err(Error::InvalidParameter(format!(
+            "rac_sweep_with needs {} results, got {}",
+            needed.len(),
+            solved.len()
+        )));
+    };
+    Ok(freqs
+        .iter()
+        .map(|&f| match rest.split_first() {
+            Some((r, later)) if f > 0.0 => {
+                rest = later;
+                rac_point(f, r, dc)
+            }
+            _ => rac_point(f, dc, dc),
+        })
+        .collect())
+}
+
+fn check_sweep(freqs: &[f64]) -> Result<()> {
+    if freqs.is_empty() || freqs.len() > MAX_SWEEP_POINTS {
+        return Err(Error::InvalidParameter(format!(
+            "rac_sweep needs 1 to {MAX_SWEEP_POINTS} frequencies, got {}",
+            freqs.len()
+        )));
+    }
+    if let Some(f) = freqs.iter().find(|&&f| !(f >= 0.0 && f.is_finite())) {
+        return Err(Error::InvalidParameter(format!(
+            "frequency must be finite and >= 0 Hz, got {f}"
+        )));
+    }
+    Ok(())
+}
+
+/// Sweep point of the solve `r` at `f` (Hz) with the DC solve `dc` of the same model.
+fn rac_point(f: f64, r: &EddyCurrentResult, dc: &EddyCurrentResult) -> RacPoint {
+    RacPoint {
+        f_hz: f,
+        r_ac_ohm_per_m: r.r_ohm_per_m,
+        l_ac_h_per_m: r.l_h_per_m,
+        f_r: r.r_ohm_per_m / dc.r_ohm_per_m,
+        delta_skin_m: r.delta_skin_m,
+    }
 }
 
 /// Largest number of frequencies of one [`rac_sweep`].
