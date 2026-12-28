@@ -262,7 +262,8 @@ fn circular_coil_in_closed_form() {
     }
 }
 
-/// L' = μ0·(g + 2·t/3)/w for wide bars at DC, from the energy, and R' = 2/(σ·w·t).
+/// L' = μ0·(g + 2·t/3)/w for wide bars at DC, from the energy, and R' = 2/(σ·w·t). With the fringe field
+/// at the edges, L' = μ0/π·ln(GMD/GMR) of two rectangles is 20.096 nH/m (integrated numerically).
 #[test]
 fn resistance_and_inductance_of_a_wide_pair() {
     let (w, t, g) = (100e-3, 1e-3, 1e-3);
@@ -271,12 +272,12 @@ fn resistance_and_inductance_of_a_wide_pair() {
         .solve(0.0, 0)
         .unwrap();
     assert!((r.r_ohm_per_m * COPPER * w * t / 2.0 - 1.0).abs() < 1e-3);
-    // The fringe field at the edges lowers L' a little.
-    let l = MU0 * (g + 2.0 * t / 3.0) / w;
+    let wide = MU0 * (g + 2.0 * t / 3.0) / w;
+    assert!(r.l_h_per_m < wide, "{}", r.l_h_per_m);
     assert!(
-        (0.93..1.0).contains(&(r.l_h_per_m / l)),
+        (r.l_h_per_m / 20.096e-9 - 1.0).abs() < 0.01,
         "{}",
-        r.l_h_per_m / l
+        r.l_h_per_m
     );
 }
 
