@@ -489,6 +489,8 @@ pub fn eddy_vector_potential(
 ///   [`crate::fe::TRI_QUAD_DEG4`]; 0 in non-conducting triangles.
 /// - [`FieldQuantity::LossDensity`]: exact triangle mean of the time-averaged loss density
 ///   p = ½·|Ĵ|²/σ in W/m³, so ∫ p dA = ½·|Î|²·R' (W/m; = I_rms²·R'), the loss of the solve.
+/// - [`FieldQuantity::FluxDensity`]: |B̂| = √(|B̂_x|² + |B̂_y|²) in T (peak amplitudes), constant per
+///   triangle (|∇Â| of P1), everywhere.
 ///
 /// Floating conductors (conducting regions outside every listed conductor) use their own u,
 /// recovered from the zero-net-current constraint u = jω·∫σA dA / ∫σ dA (the circuit equation
@@ -512,10 +514,11 @@ pub fn eddy_field_map(
     }
     if !matches!(
         quantity,
-        FieldQuantity::CurrentDensity | FieldQuantity::LossDensity
+        FieldQuantity::CurrentDensity | FieldQuantity::LossDensity | FieldQuantity::FluxDensity
     ) {
         return Err(Error::InvalidParameter(format!(
-            "eddy currents have no field map of {quantity:?} (use CurrentDensity or LossDensity)"
+            "eddy currents have no field map of {quantity:?} (use CurrentDensity, LossDensity \
+             or FluxDensity)"
         )));
     }
     if solution.a.len() != mesh.vertices.len()
@@ -527,6 +530,16 @@ pub fn eddy_field_map(
         ));
     }
     let nt = mesh.triangles.len();
+    if quantity == FieldQuantity::FluxDensity {
+        let values = (0..nt).map(|t| {
+            let e = P1Element::of(mesh, t)?;
+            let [re, im] = [|z: Complex64| z.re, |z: Complex64| z.im]
+                .map(|part| e.gradient(mesh.triangles[t].map(|v| part(solution.a[v]))));
+            Ok(re[0].hypot(re[1]).hypot(im[0].hypot(im[1])) * current_peak.abs())
+        });
+        let values = values.collect::<Result<Vec<f64>>>()?;
+        return FieldMap::new(mesh, quantity, values, refinement_levels);
+    }
     let jw = Complex64::new(0.0, 2.0 * std::f64::consts::PI * problem.frequency);
     let mut sig = Vec::with_capacity(nt);
     for &m in &mesh.triangle_materials {

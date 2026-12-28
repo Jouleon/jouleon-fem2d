@@ -74,6 +74,7 @@ pub mod observe;
 pub mod poisson;
 pub mod probe;
 pub mod sparse;
+pub mod stray;
 pub mod templates;
 pub mod thermal;
 pub mod thermal_transient;

@@ -57,18 +57,23 @@
 //! the types in this module; an example is in the tests (`coax_json`).
 
 use jouleon_core::{Error, Result};
+use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
-use crate::axisymmetric::AxisymmetricProblem;
+use crate::axisymmetric::{axisymmetric_flux_function, AxisymmetricProblem};
 use crate::bh::BhCurve;
-use crate::eddy::{DirichletBoundary, EddyConductor, EddyCurrentProblem};
+use crate::eddy::{solve_eddy_current, DirichletBoundary, EddyConductor, EddyCurrentProblem};
 use crate::electrostatics::ElectrostaticProblem;
 use crate::geometry::{
     distance_to_segment, Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId,
 };
-use crate::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
+use crate::magnetostatics::{vector_potential, Coil, CoilPart, MagnetostaticProblem};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
-use crate::nonlinear::{AxisymmetricNonlinearProblem, NonlinearMagnetostaticProblem};
+use crate::nonlinear::{
+    solve_nonlinear, solve_nonlinear_axisymmetric, AxisymmetricNonlinearProblem, NewtonOptions,
+    NonlinearMagnetostaticProblem,
+};
+use crate::stray::StrayField;
 use crate::templates::{circle_segments, refine_uniform_on_circles, MAX_STEINER_POINTS};
 use crate::thermal::{
     BoundarySelection as ThermalSelection, ConductorMaterial, ThermalBoundary, ThermalCondition,
@@ -1507,6 +1512,71 @@ impl BuiltModel {
         })
     }
 
+    /// The field around the conductors for the current `current_peak` (A, peak amplitude, per turn) in
+    /// the coil `coil` (`None`: the first one) at `frequency` (Hz, ≥ 0). A planar coil of solid conductors
+    /// is solved with eddy currents (F3). A coil with a stranded conductor, and every coil of a body of
+    /// revolution, is solved as static field: `frequency` then counts for the induced voltages only, and
+    /// eddy currents in other conducting parts are missing. The same holds for a model with a B-H curve,
+    /// which is solved with this curve at the peak of the current ([`crate::nonlinear`]).
+    ///
+    /// Errors: those of [`BuiltModel::eddy_problem`], [`BuiltModel::magnetostatic_problem`],
+    /// [`BuiltModel::axisymmetric_problem`], [`solve_nonlinear`] and [`StrayField::new`].
+    pub fn stray_field(
+        &self,
+        coil: Option<&str>,
+        frequency: f64,
+        current_peak: f64,
+    ) -> Result<StrayField> {
+        self.require_coils()?;
+        if !(current_peak.is_finite() && current_peak != 0.0) {
+            return invalid(format!(
+                "the current must be finite and not 0 A, got {current_peak}"
+            ));
+        }
+        let k = coil.map_or(Ok(0), |name| self.coil_index(name))?;
+        let mut currents = vec![0.0; self.coils.len()];
+        let mesh = self.mesh.clone();
+        if !self.bh.is_empty() {
+            currents[k] = current_peak;
+            let options = NewtonOptions::default();
+            let axisymmetric = matches!(self.kind(), ModelKind::Axisymmetric);
+            let solution = if axisymmetric {
+                let problem = self.axisymmetric_nonlinear_problem()?;
+                solve_nonlinear_axisymmetric(&problem, &currents, &options)?
+            } else {
+                solve_nonlinear(
+                    &self.nonlinear_magnetostatic_problem()?,
+                    &currents,
+                    &options,
+                )?
+            };
+            // Per A: `StrayField` multiplies with the current again.
+            let a = solution.a_wb_per_m.into_iter().map(|a| a / current_peak);
+            if axisymmetric {
+                let psi: Vec<f64> = a.collect();
+                return StrayField::axisymmetric(mesh, &psi, frequency, current_peak);
+            }
+            return StrayField::new(
+                mesh,
+                a.map(Complex64::from).collect(),
+                frequency,
+                current_peak,
+            );
+        }
+        currents[k] = 1.0;
+        if matches!(self.kind(), ModelKind::Axisymmetric) {
+            let psi = axisymmetric_flux_function(&self.axisymmetric_problem()?, &currents)?;
+            return StrayField::axisymmetric(mesh, &psi, frequency, current_peak);
+        }
+        let a = if frequency > 0.0 && self.eddy_conductors[k].is_some() {
+            solve_eddy_current(&self.eddy_problem(&self.coil_names[k], frequency)?)?.a
+        } else {
+            let a = vector_potential(&self.magnetostatic_problem()?, &currents)?;
+            a.into_iter().map(Complex64::from).collect()
+        };
+        StrayField::new(mesh, a, frequency, current_peak)
+    }
+
     /// The F4 problem (planar electrostatics): non-ground electrodes are the conductors of the
     /// capacitance matrix, ground electrodes the 0 V reference.
     ///
@@ -2121,6 +2191,29 @@ mod tests {
         let w = *rec.w_mag_j.last().unwrap();
         assert!((w / (0.5 * l * 4.0) - 1.0).abs() < 0.01, "W {w}");
         assert!(rec.newton_iterations >= 2);
+    }
+
+    /// Between the conductors of a coax H = N·I/(2π·r) for any material (Ampère's law). The gap has the
+    /// curve B = 5·μ0·H up to 1 kA/m and continues with μ0, so B follows in closed form far from the knee.
+    #[test]
+    fn stray_field_follows_the_bh_curve() {
+        let mut m = coax("stranded");
+        let knee = 5.0 * MU_0 * 1000.0;
+        let curve = [
+            [500.0, 0.5 * knee],
+            [1000.0, knee],
+            [2000.0, knee + MU_0 * 1000.0],
+        ];
+        m.materials[1].bh_curve = Some(serde_json::from_value(serde_json::json!(curve)).unwrap());
+        let built = m.build().unwrap();
+        // N = 10, r = 2 mm: 398 A/m and 7958 A/m.
+        for i in [0.5, 10.0] {
+            let h = 10.0 * i / (2.0 * PI * 2e-3);
+            let want = (5.0 * MU_0 * h).min(knee + MU_0 * (h - 1000.0));
+            let field = built.stray_field(None, 50.0, i).unwrap();
+            let b = field.at(&[Point2 { x: 2e-3, y: 0.0 }]).unwrap()[0].b_abs_t;
+            assert!((b / want - 1.0).abs() < 0.03, "{i} A: {b} T, {want} T");
+        }
     }
 
     #[test]

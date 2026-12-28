@@ -4,6 +4,21 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-28
+
+### Added
+
+- Stray field (`StrayField`, jouleon/jouleon#450): flux density along a line, the distance from which it
+  stays below a value, and flux linkage, mutual inductance and induced voltage of a loop, for planar
+  and axisymmetric models. `EddyCurrentModel`, `AxisymmetricInductanceModel` and
+  `custom::BuiltModel` give it with `stray_field`.
+- Template `busbar_pair`: two parallel bars that carry the current there and back.
+- `eddy_field_map` gives the flux density too.
+
+### Changed
+
+- Pin jouleon-core 3.10.0.
+
 ## [3.0.10] - 2026-12-28
 
 ### Changed

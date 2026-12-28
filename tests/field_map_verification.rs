@@ -449,7 +449,7 @@ fn eddy_field_map_decimation_keeps_the_loss() {
     eprintln!("decimated loss integral rel {e:.2e}");
     assert!(e.abs() < 2.5e-3, "{e:e}");
     assert!(model
-        .field_map(f, 0, FieldQuantity::FluxDensity, 1.0, None)
+        .field_map(f, 0, FieldQuantity::MagneticFlux, 1.0, None)
         .is_err());
 }
 
