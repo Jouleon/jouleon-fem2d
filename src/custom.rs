@@ -57,18 +57,20 @@
 //! the types in this module; an example is in the tests (`coax_json`).
 
 use jouleon_core::{Error, Result};
+use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
-use crate::axisymmetric::AxisymmetricProblem;
+use crate::axisymmetric::{axisymmetric_flux_function, AxisymmetricProblem};
 use crate::bh::BhCurve;
-use crate::eddy::{DirichletBoundary, EddyConductor, EddyCurrentProblem};
+use crate::eddy::{solve_eddy_current, DirichletBoundary, EddyConductor, EddyCurrentProblem};
 use crate::electrostatics::ElectrostaticProblem;
 use crate::geometry::{
     distance_to_segment, Geometry, MaterialId, ModelKind, Point2, Polygon, Region, RegionId,
 };
-use crate::magnetostatics::{Coil, CoilPart, MagnetostaticProblem};
+use crate::magnetostatics::{vector_potential, Coil, CoilPart, MagnetostaticProblem};
 use crate::mesh::{mesh_geometry, Mesh, MeshOptions};
 use crate::nonlinear::{AxisymmetricNonlinearProblem, NonlinearMagnetostaticProblem};
+use crate::stray::StrayField;
 use crate::templates::{circle_segments, refine_uniform_on_circles, MAX_STEINER_POINTS};
 use crate::thermal::{
     BoundarySelection as ThermalSelection, ConductorMaterial, ThermalBoundary, ThermalCondition,
@@ -1505,6 +1507,38 @@ impl BuiltModel {
             dirichlet: self.dirichlet_boundary()?,
             frequency,
         })
+    }
+
+    /// The field around the conductors for the current `current_peak` (A, peak amplitude, per turn) in
+    /// the coil `coil` (`None`: the first one) at `frequency` (Hz, ≥ 0). A planar coil of solid conductors
+    /// is solved with eddy currents (F3). A coil with a stranded conductor, and every coil of a body of
+    /// revolution, is solved as static field: `frequency` then counts for the induced voltages only, and
+    /// eddy currents in other conducting parts are missing.
+    ///
+    /// Errors: those of [`BuiltModel::eddy_problem`], [`BuiltModel::magnetostatic_problem`],
+    /// [`BuiltModel::axisymmetric_problem`] and [`StrayField::new`].
+    pub fn stray_field(
+        &self,
+        coil: Option<&str>,
+        frequency: f64,
+        current_peak: f64,
+    ) -> Result<StrayField> {
+        self.require_coils()?;
+        let k = coil.map_or(Ok(0), |name| self.coil_index(name))?;
+        let mut currents = vec![0.0; self.coils.len()];
+        currents[k] = 1.0;
+        let mesh = self.mesh.clone();
+        if matches!(self.kind(), ModelKind::Axisymmetric) {
+            let psi = axisymmetric_flux_function(&self.axisymmetric_problem()?, &currents)?;
+            return StrayField::axisymmetric(mesh, &psi, frequency, current_peak);
+        }
+        let a = if frequency > 0.0 && self.eddy_conductors[k].is_some() {
+            solve_eddy_current(&self.eddy_problem(&self.coil_names[k], frequency)?)?.a
+        } else {
+            let a = vector_potential(&self.magnetostatic_problem()?, &currents)?;
+            a.into_iter().map(Complex64::from).collect()
+        };
+        StrayField::new(mesh, a, frequency, current_peak)
     }
 
     /// The F4 problem (planar electrostatics): non-ground electrodes are the conductors of the

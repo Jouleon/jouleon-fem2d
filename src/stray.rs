@@ -4,7 +4,7 @@
 //! The base is a solved planar model with currents in z ([`crate::templates::EddyCurrentModel::stray_field`],
 //! or any mesh with its nodal vector potential: [`StrayField::new`]), or a body of revolution, e.g. a
 //! cylindrical coil ([`crate::templates::AxisymmetricInductanceModel::stray_field`],
-//! [`StrayField::axisymmetric`]).
+//! [`StrayField::axisymmetric`]). A free model gives both ([`crate::custom::BuiltModel::stray_field`]).
 //!
 //! **Induced voltage.** Two long conductors parallel to z at the points p and q close a loop of the
 //! length l. The flux through it is the difference of the vector potentials (J. D. Jackson, *Classical
@@ -130,15 +130,6 @@ impl StrayField {
         })
     }
 
-    /// The static field on `mesh` with the nodal vector potential `a` for 1 A (Wb/m,
-    /// [`crate::magnetostatics::vector_potential`]) and for the current `current` (A).
-    ///
-    /// Errors: as [`Self::new`].
-    pub fn magnetostatic(mesh: Mesh, a: &[f64], current: f64) -> Result<Self> {
-        let a = a.iter().map(|&a| Complex64::from(a)).collect();
-        Self::new(mesh, a, 0.0, current)
-    }
-
     /// The field of a body of revolution on the r–z `mesh` with the nodal flux function `psi` for 1 A
     /// (Wb/rad, [`crate::axisymmetric::axisymmetric_flux_function`]). `frequency` and `current_peak` as in
     /// [`Self::new`].
@@ -166,6 +157,12 @@ impl StrayField {
             scale: Some(scale),
             ..field
         })
+    }
+
+    /// True for a body of revolution: points are (r, z), victims circles
+    /// ([`Self::induced_coaxial`]).
+    pub fn is_axisymmetric(&self) -> bool {
+        self.scale.is_some()
     }
 
     /// Field at `points` (m). In a body of revolution a point is (r, z), the components of B are (B_r,
