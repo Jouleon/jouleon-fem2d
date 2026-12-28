@@ -187,27 +187,28 @@ pub fn solve_eddy_current_observed(
     Ok(s)
 }
 
-/// [`solve_eddy_current`] with the COCG preconditioner `preconditioner` (the default is
-/// [`Preconditioner::Ic0`]); it changes [`EddyCurrentSolution::iterations`], not the result.
+/// [`solve_eddy_current`] solved iteratively with the COCG preconditioner `preconditioner`
+/// instead of the complete factorisation (the default); it changes
+/// [`EddyCurrentSolution::iterations`], not the result.
 ///
 /// Errors: those of [`solve_eddy_current`].
 pub fn solve_eddy_current_with(
     problem: &EddyCurrentProblem<'_>,
     preconditioner: Preconditioner,
 ) -> Result<EddyCurrentSolution> {
-    unobserved(1, |t| solve_tracked_with(problem, preconditioner, t))
+    unobserved(1, |t| solve_tracked_with(problem, Some(preconditioner), t))
 }
 
 pub(crate) fn solve_eddy_current_tracked(
     problem: &EddyCurrentProblem<'_>,
     tracker: &mut Tracker<'_>,
 ) -> Result<EddyCurrentSolution> {
-    solve_tracked_with(problem, Preconditioner::Ic0, tracker)
+    solve_tracked_with(problem, None, tracker)
 }
 
 fn solve_tracked_with(
     problem: &EddyCurrentProblem<'_>,
-    preconditioner: Preconditioner,
+    preconditioner: Option<Preconditioner>,
     tracker: &mut Tracker<'_>,
 ) -> Result<EddyCurrentSolution> {
     let mesh = problem.mesh;
@@ -370,7 +371,13 @@ fn solve_tracked_with(
         max_iter: None,
     };
     let zeros = vec![0.0; nf];
-    let pre = ComplexPrecond::new(&a_mat, preconditioner)?;
+    let pre = match preconditioner {
+        Some(kind) => ComplexPrecond::new(&a_mat, kind)?,
+        None => tracker.part(0, 2, |t| {
+            t.report(0.0, 0)?;
+            ComplexPrecond::automatic(&a_mat, &mut None, t)
+        })?,
+    };
     let mut x: Vec<Vec<Complex64>> = Vec::with_capacity(nc);
     let mut iterations = 0;
     for (k, load) in loads.iter().enumerate() {

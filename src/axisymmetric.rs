@@ -47,7 +47,8 @@ use crate::field_map::{FieldMap, FieldMaps, FieldQuantity, NodalField};
 use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::magnetostatics::{check_part, material_value, Coil};
 use crate::mesh::Mesh;
-use crate::poisson::solve_dirichlet;
+use crate::observe::unobserved;
+use crate::poisson::{solve_dirichlet, DirichletSystem};
 use crate::sparse::{CgOptions, CsrMatrix};
 
 /// Axisymmetric magnetostatic problem.
@@ -330,8 +331,9 @@ pub fn axisymmetric_inductance_matrix(
     let mut l = vec![vec![0.0; nc]; nc];
     let mut energy = Vec::with_capacity(nc);
     let options = CgOptions::default();
+    let system = unobserved(1, |t| DirichletSystem::new(&p.k, &p.fixed, t))?;
     for j in 0..nc {
-        let psi = solve_dirichlet(&p.k, &p.loads[j], &p.fixed, &zeros, &options)?;
+        let (psi, _) = unobserved(1, |t| system.solve(&p.loads[j], &zeros, &options, t))?;
         for i in 0..nc {
             l[i][j] = dot(&p.loads[i], &psi);
         }

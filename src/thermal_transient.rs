@@ -40,8 +40,8 @@ use jouleon_core::{Error, Result};
 use crate::geometry::{MaterialId, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Observer, Tracker};
-use crate::poisson::solve_dirichlet_tracked;
-use crate::sparse::{solve_cg_tracked, CgOptions};
+use crate::poisson::DirichletSystem;
+use crate::sparse::{pcg_tracked, CgOptions, RealPrecond};
 use crate::thermal::{
     add_matrices, add_scaled, extremes, triangle_data, BoundarySetup, ThermalBoundary,
     ThermalGeometry, Weights,
@@ -179,6 +179,12 @@ pub fn solve_thermal_transient_observed(
     Ok(r)
 }
 
+/// The prepared step matrix, without or with fixed-temperature vertices.
+enum StepSolver<'a> {
+    Free(RealPrecond),
+    Fixed(DirichletSystem<'a>),
+}
+
 fn solve_tracked(
     p: &TransientThermalProblem<'_>,
     o: &TransientThermalOptions,
@@ -288,6 +294,7 @@ fn solve_tracked(
         t_c: Vec::new(),
     };
     let mut q = q0.clone();
+    let mut solver: Option<StepSolver<'_>> = None;
     for n in 0..o.steps {
         tracker.begin_step(n)?;
         if let Some(qs) = p.q_steps {
@@ -302,10 +309,18 @@ fn solve_tracked(
             .zip(b_conv.iter().zip(&b_q))
             .map(|(x, (c, d))| x + c + d)
             .collect();
-        let new = if bnd.fixed.is_empty() {
-            solve_cg_tracked(&s, &rhs, &cg, tracker)?
-        } else {
-            solve_dirichlet_tracked(&s, &rhs, &bnd.fixed, &bnd.fixed_values, &cg, tracker)?
+        // The matrix is the same in every step: it is factorised in the first one.
+        if solver.is_none() {
+            solver = Some(if bnd.fixed.is_empty() {
+                StepSolver::Free(RealPrecond::automatic(&s, &mut None, tracker)?)
+            } else {
+                StepSolver::Fixed(DirichletSystem::new(&s, &bnd.fixed, tracker)?)
+            });
+        }
+        let new = match &solver {
+            Some(StepSolver::Free(pre)) => pcg_tracked(&s, &rhs, &cg, pre, tracker)?.x,
+            Some(StepSolver::Fixed(d)) => d.solve(&rhs, &bnd.fixed_values, &cg, tracker)?.0,
+            None => return Err(Error::SingularMatrix),
         };
         if let Some(v) = new.iter().position(|x| !x.is_finite()) {
             return Err(Error::NonFinite(format!("temperature of vertex {v}")));

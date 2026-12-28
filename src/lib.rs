@@ -9,7 +9,8 @@
 //!   maximum area), region tagging, uniform (red) refinement (P5-FEM-00, P5-FEM-01).
 //! - [`fe`]: P1 triangle (shape-function gradients, element stiffness), degree-4 quadrature.
 //! - [`sparse`]: CSR matrix, conjugate gradients and COCG with the IC(0) (default) or Jacobi
-//!   preconditioner (V20-FEM-01).
+//!   preconditioner (V20-FEM-01); the formulations use a complete sparse factorisation (nested
+//!   dissection, multifrontal; module `direct`) with these solvers as residual test and fallback.
 //! - [`poisson`]: assembly and Dirichlet solve of −∇·(k∇u) = f, L2/H1 error norms.
 //! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01), observed order
 //!   and Richardson extrapolation of refinement studies (P5-AI-05).
@@ -60,6 +61,7 @@ pub mod constants;
 pub mod current_flow;
 pub mod custom;
 pub(crate) mod decimate;
+pub(crate) mod direct;
 pub mod dxf;
 pub mod eddy;
 pub mod electrostatics;

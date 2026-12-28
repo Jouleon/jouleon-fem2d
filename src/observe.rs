@@ -3,12 +3,14 @@
 //! Long solves have `*_observed` variants that take an observer
 //! `&mut dyn FnMut(SolveProgress) -> Control`, the pattern of the `jouleon-core` circuit
 //! simulations ([`jouleon_core::circuit::Control`] is reused). The observer is called inside
-//! the iterative solvers (once per CG/COCG iteration) and between the points of a sweep.
+//! the linear solves (during the factorisation and once per CG/COCG iteration) and between the
+//! points of a sweep.
 //! Returning [`Control::Stop`] ends the call at once with [`jouleon_core::Error::Cancelled`];
 //! the observer runs on the caller's thread, the solver keeps no state between calls.
 //!
 //! **Fraction done.** A call is split into equal steps (one per sweep point or linear solve).
-//! Inside an iterative solve the fraction of the current step is estimated from the residual,
+//! Inside a factorisation the fraction of the current step follows the arithmetic operations
+//! done, inside an iterative solve it is estimated from the residual,
 //! ln(‖r‖/‖b‖)/ln(rel_tol) clamped to [0, 1]. [`SolveProgress::fraction`] is non-decreasing
 //! over the whole call, starts at ≥ 0 and the last call of a completed run reports exactly 1.
 
@@ -28,7 +30,9 @@ pub struct SolveProgress {
     pub step: usize,
     /// Number of steps of the call (count, ≥ 1).
     pub steps: usize,
-    /// Iterations of the current iterative linear solve (count; 0 between solves).
+    /// Position inside the current linear solve (count from 1; 0 between solves): the iteration
+    /// of an iterative solve, or the number of the report of a complete factorisation (at most
+    /// 50 of them, in equal shares of the work).
     pub iteration: usize,
 }
 

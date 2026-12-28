@@ -8,7 +8,7 @@
 //! assembled from the element tangent of [`crate::bh`] and is symmetric positive definite.
 //!
 //! **Newton–Raphson with damping.** From the start vector A (zero or a given one): solve
-//! J(A)·δ = −r(A) (PCG, IC(0)), then take A + α·δ with the first α in 1, ½, ¼, … (≥ 2⁻¹⁰)
+//! J(A)·δ = −r(A) (complete factorisation of J, [`crate::sparse`]), then take A + α·δ with the first α in 1, ½, ¼, … (≥ 2⁻¹⁰)
 //! for which ‖r(A + αδ)‖ ≤ (1 − 10⁻⁴·α)·‖r(A)‖ (Armijo backtracking on the residual norm,
 //! a descent direction because rᵀJδ = −‖r‖²; C. T. Kelley, *Iterative Methods for Linear and
 //! Nonlinear Equations*, SIAM 1995, §8.1). Converged when ‖r‖₂ ≤ `rel_tol`·‖b‖₂. A linear
@@ -25,6 +25,8 @@
 //! *Finite Elements for Electrical Engineers*, 3rd ed., ch. 5 (non-linear magnetics);
 //! D. Meeker, FEMM 4.2 manual (ν(B²) form of the B-H curve).
 
+use std::sync::Arc;
+
 use jouleon_core::{Error, Result};
 
 use crate::axisymmetric::{
@@ -32,12 +34,13 @@ use crate::axisymmetric::{
 };
 use crate::bh::BhCurve;
 use crate::constants::MU_0;
+use crate::direct::Analysis;
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
 use crate::magnetostatics::{coil_load, material_value, Coil, MagnetostaticProblem};
 use crate::mesh::Mesh;
 use crate::observe::unobserved;
-use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, Preconditioner, RealPrecond};
+use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, FixedPattern, RealPrecond};
 
 /// Magnetic law of one triangle.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,6 +247,8 @@ struct Setup {
     curves: Vec<BhCurve>,
     free: Vec<usize>,
     free_index: Vec<usize>,
+    /// Places of the element tangents in the matrix of the free vertices.
+    pattern: FixedPattern,
     /// Coil loads at 1 A, free entries.
     loads: Vec<Vec<f64>>,
     /// Coil loads at 1 A, all vertices.
@@ -332,7 +337,16 @@ fn setup_from(
         loads.push(free.iter().map(|&v| g[v]).collect());
         loads_full.push(g);
     }
+    let pattern = FixedPattern::new(
+        free.len(),
+        mesh.triangles.iter().flat_map(|tri| {
+            let f = tri.map(|v| free_index[v]);
+            let pairs = (0..9).map(move |k| (f[k / 3], f[k % 3]));
+            pairs.filter(|&(i, j)| i != usize::MAX && j != usize::MAX)
+        }),
+    )?;
     Ok(Setup {
+        pattern,
         elements,
         laws,
         curves,
@@ -351,7 +365,6 @@ impl Setup {
             .collect()
     }
 
-    /// Internal force N(A) (free entries), the tangent (if asked) and the energy (J/m).
     /// Triangles with a curve law whose |B| = |∇A| (all vertices `af`, Wb/m) lies above the
     /// curve's last point.
     fn elements_beyond_table(&self, mesh: &Mesh, af: &[f64]) -> usize {
@@ -368,16 +381,11 @@ impl Setup {
             .count()
     }
 
-    fn assemble(
-        &self,
-        mesh: &Mesh,
-        a: &[f64],
-        tangent: bool,
-    ) -> Result<(Vec<f64>, Option<CsrMatrix>, f64)> {
-        let af = self.full(a);
-        let nf = self.free.len();
-        let mut force = vec![0.0; nf];
-        let mut trip = Vec::with_capacity(if tangent { 9 * mesh.triangles.len() } else { 0 });
+    /// The state at the vector potential `a` (free vertices).
+    fn state(&self, mesh: &Mesh, a: Vec<f64>) -> State {
+        let af = self.full(&a);
+        let mut force = vec![0.0; self.free.len()];
+        let mut tangent = Vec::with_capacity(9 * mesh.triangles.len());
         let mut energy = 0.0;
         for (t, tri) in mesh.triangles.iter().enumerate() {
             let (r, j, w) = element_tangent(
@@ -387,29 +395,36 @@ impl Setup {
                 tri.map(|v| af[v]),
             );
             energy += w;
-            for i in 0..3 {
-                let fi = self.free_index[tri[i]];
-                if fi == usize::MAX {
-                    continue;
-                }
-                force[fi] += r[i];
-                if tangent {
-                    for m in 0..3 {
-                        let fm = self.free_index[tri[m]];
-                        if fm != usize::MAX {
-                            trip.push((fi, fm, j[i][m]));
-                        }
-                    }
-                }
+            let free = tri.map(|v| self.free_index[v]);
+            for i in (0..3).filter(|&i| free[i] != usize::MAX) {
+                force[free[i]] += r[i];
+                tangent.extend((0..3).filter(|&m| free[m] != usize::MAX).map(|m| j[i][m]));
             }
         }
-        let jac = if tangent {
-            Some(CsrMatrix::from_triplets(nf, trip)?)
-        } else {
-            None
-        };
-        Ok((force, jac, energy))
+        State {
+            a,
+            force,
+            tangent,
+            energy,
+        }
     }
+
+    /// Tangent matrix (free rows and columns) of `state`.
+    fn tangent(&self, state: &State) -> Result<CsrMatrix> {
+        self.pattern.matrix(state.tangent.iter().copied())
+    }
+}
+
+/// Element sums at one vector potential.
+struct State {
+    /// Vector potential of the free vertices (Wb/m; axisymmetric ψ in Wb/rad).
+    a: Vec<f64>,
+    /// Internal force N(A), free entries.
+    force: Vec<f64>,
+    /// Contributions to the tangent in the order of [`Setup::pattern`].
+    tangent: Vec<f64>,
+    /// Magnetic energy (J/m; axisymmetric J).
+    energy: f64,
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -439,56 +454,48 @@ fn linear_solve(j: &CsrMatrix, pre: &RealPrecond, b: &[f64], cg: &mut usize) -> 
     Ok(s.x)
 }
 
-/// Newton solve on the free vertices from `a`; returns (A free, iterations, rel. residual).
+/// Newton solve on the free vertices from `a`; returns the converged state, the iterations and
+/// the relative residual. `analysis` keeps the elimination order of the tangent matrices.
 fn newton(
     s: &Setup,
     mesh: &Mesh,
     b: &[f64],
-    mut a: Vec<f64>,
+    a: Vec<f64>,
     options: &NewtonOptions,
     cg: &mut usize,
-) -> Result<(Vec<f64>, usize, f64)> {
+    analysis: &mut Option<Arc<Analysis>>,
+) -> Result<(State, usize, f64)> {
     let b_norm = norm(b);
     if b_norm == 0.0 {
-        return Ok((vec![0.0; b.len()], 0, 0.0));
+        return Ok((s.state(mesh, vec![0.0; b.len()]), 0, 0.0));
     }
-    let residual = |a: &[f64], tangent: bool| -> Result<(Vec<f64>, Option<CsrMatrix>)> {
-        let (f, j, _) = s.assemble(mesh, a, tangent)?;
-        Ok((f.iter().zip(b).map(|(f, b)| f - b).collect(), j))
-    };
-    let (mut r, mut jac) = residual(&a, true)?;
-    let mut r_norm = norm(&r);
+    let residual = |x: &State| -> Vec<f64> { x.force.iter().zip(b).map(|(f, b)| f - b).collect() };
+    let mut state = s.state(mesh, a);
     for it in 0..=options.max_iter {
+        let r = residual(&state);
+        let r_norm = norm(&r);
         if !r_norm.is_finite() {
             return Err(Error::NonFinite("Newton residual of the B-H solve".into()));
         }
         if r_norm <= options.rel_tol * b_norm {
-            return Ok((a, it, r_norm / b_norm));
+            return Ok((state, it, r_norm / b_norm));
         }
         if it == options.max_iter {
             break;
         }
-        let Some(j) = jac.take() else {
-            return Err(Error::SingularMatrix);
-        };
-        let pre = RealPrecond::new(&j, Preconditioner::Ic0)?;
+        let j = s.tangent(&state)?;
+        let pre = unobserved(1, |t| RealPrecond::automatic(&j, analysis, t))?;
         let neg: Vec<f64> = r.iter().map(|v| -v).collect();
         let delta = linear_solve(&j, &pre, &neg, cg)?;
         let mut alpha = 1.0;
-        loop {
-            let trial: Vec<f64> = a.iter().zip(&delta).map(|(x, d)| x + alpha * d).collect();
-            let (rt, _) = residual(&trial, false)?;
-            let rt_norm = norm(&rt);
-            if rt_norm <= (1.0 - 1e-4 * alpha) * r_norm || alpha < 1e-3 {
-                a = trial;
-                break;
+        state = loop {
+            let moved = state.a.iter().zip(&delta).map(|(x, d)| x + alpha * d);
+            let trial = s.state(mesh, moved.collect());
+            if norm(&residual(&trial)) <= (1.0 - 1e-4 * alpha) * r_norm || alpha < 1e-3 {
+                break trial;
             }
             alpha *= 0.5;
-        }
-        let (rn, jn) = residual(&a, true)?;
-        r = rn;
-        jac = jn;
-        r_norm = norm(&r);
+        };
     }
     Err(Error::NoConvergence {
         iterations: options.max_iter,
@@ -517,7 +524,7 @@ pub fn solve_nonlinear(
     options: &NewtonOptions,
 ) -> Result<NonlinearSolution> {
     let s = setup(problem)?;
-    solve_with(problem.linear.mesh, &s, currents, None, options)
+    solve_with(problem.linear.mesh, &s, currents, None, options, &mut None)
 }
 
 /// [`solve_nonlinear`] for an axisymmetric problem. The result holds whole-body values:
@@ -531,7 +538,7 @@ pub fn solve_nonlinear_axisymmetric(
     options: &NewtonOptions,
 ) -> Result<NonlinearSolution> {
     let s = setup_axisymmetric(problem)?;
-    solve_with(problem.linear.mesh, &s, currents, None, options)
+    solve_with(problem.linear.mesh, &s, currents, None, options, &mut None)
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -541,6 +548,7 @@ fn solve_with(
     currents: &[f64],
     start: Option<Vec<f64>>,
     options: &NewtonOptions,
+    analysis: &mut Option<Arc<Analysis>>,
 ) -> Result<NonlinearSolution> {
     check_options(options)?;
     let nc = s.loads.len();
@@ -558,10 +566,9 @@ fn solve_with(
     }
     let mut cg = 0;
     let a0 = start.unwrap_or_else(|| vec![0.0; nf]);
-    let (a, iterations, rel) = newton(s, mesh, &b, a0, options, &mut cg)?;
-    let (_, jac, energy) = s.assemble(mesh, &a, true)?;
-    let jac = jac.ok_or(Error::SingularMatrix)?;
-    let pre = RealPrecond::new(&jac, Preconditioner::Ic0)?;
+    let (state, iterations, rel) = newton(s, mesh, &b, a0, options, &mut cg, analysis)?;
+    let jac = s.tangent(&state)?;
+    let pre = unobserved(1, |t| RealPrecond::automatic(&jac, analysis, t))?;
     let mut l = vec![vec![0.0; nc]; nc];
     for j in 0..nc {
         let x = linear_solve(&jac, &pre, &s.loads[j], &mut cg)?;
@@ -576,13 +583,13 @@ fn solve_with(
             l[j][i] = m;
         }
     }
-    let af = s.full(&a);
+    let af = s.full(&state.a);
     let elements_beyond_table = s.elements_beyond_table(mesh, &af);
     Ok(NonlinearSolution {
         flux_linkage_wb_per_m: s.loads_full.iter().map(|g| dot(g, &af)).collect(),
         a_wb_per_m: af,
         l_differential_h_per_m: l,
-        energy_j_per_m: energy,
+        energy_j_per_m: state.energy,
         newton_iterations: iterations,
         cg_iterations: cg,
         relative_residual: rel,
@@ -640,6 +647,7 @@ fn curve_with(
         cg_iterations: 0,
     };
     let mut prev: Option<(f64, Vec<f64>)> = None;
+    let mut analysis = None;
     for &i in currents {
         let mut c = vec![0.0; nc];
         c[coil] = i;
@@ -647,7 +655,7 @@ fn curve_with(
             Some((ip, a)) if *ip != 0.0 => Some(a.iter().map(|v| v * i / ip).collect::<Vec<f64>>()),
             _ => None,
         };
-        let sol = solve_with(mesh, s, &c, start, options)?;
+        let sol = solve_with(mesh, s, &c, start, options, &mut analysis)?;
         out.newton_iterations += sol.newton_iterations;
         out.cg_iterations += sol.cg_iterations;
         let psi = sol.flux_linkage_wb_per_m[coil];
