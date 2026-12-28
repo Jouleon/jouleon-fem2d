@@ -584,8 +584,8 @@ impl EddyCurrentModel {
 
     /// Field map ([`crate::eddy::eddy_field_map`]) of the solution at frequency `f` (Hz) and
     /// `refinement` level (as [`EddyCurrentModel::solve`]) for the loop current `current_peak`
-    /// (A, peak amplitude): [`FieldQuantity::CurrentDensity`] |Ĵ| in A/m² or
-    /// [`FieldQuantity::LossDensity`] ½|Ĵ|²/σ in W/m³. With `max_triangles` the map is
+    /// (A, peak amplitude): [`FieldQuantity::CurrentDensity`] |Ĵ| in A/m²,
+    /// [`FieldQuantity::LossDensity`] ½|Ĵ|²/σ in W/m³ or [`FieldQuantity::FluxDensity`] |B̂| in T. With `max_triangles` the map is
     /// decimated for display onto a coarser refinement level ([`FieldMap::decimate`]; the
     /// field is still the one of the fine solve).
     ///

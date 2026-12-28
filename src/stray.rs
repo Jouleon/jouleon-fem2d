@@ -130,6 +130,15 @@ impl StrayField {
         })
     }
 
+    /// The static field on `mesh` with the nodal vector potential `a` for 1 A (Wb/m,
+    /// [`crate::magnetostatics::vector_potential`]) and for the current `current` (A).
+    ///
+    /// Errors: as [`Self::new`].
+    pub fn magnetostatic(mesh: Mesh, a: &[f64], current: f64) -> Result<Self> {
+        let a = a.iter().map(|&a| Complex64::from(a)).collect();
+        Self::new(mesh, a, 0.0, current)
+    }
+
     /// The field of a body of revolution on the r–z `mesh` with the nodal flux function `psi` for 1 A
     /// (Wb/rad, [`crate::axisymmetric::axisymmetric_flux_function`]). `frequency` and `current_peak` as in
     /// [`Self::new`].

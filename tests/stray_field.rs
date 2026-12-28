@@ -5,9 +5,9 @@ use std::f64::consts::PI;
 
 use jouleon_fem2d::stray::{BelowFrom, StrayField, VictimLoop};
 use jouleon_fem2d::templates::{
-    busbar_pair, coaxial_coils, two_wire, AxisymmetricInductanceModel, CoaxialCoil,
+    busbar_pair, coaxial_coils, round_wire, two_wire, AxisymmetricInductanceModel, CoaxialCoil,
 };
-use jouleon_fem2d::Point2;
+use jouleon_fem2d::{FieldQuantity, Point2};
 
 /// μ0 in H/m (CODATA 2018).
 const MU0: f64 = 1.256_637_062_12e-6;
@@ -319,4 +319,29 @@ fn bad_input_is_an_error() {
     assert!(coil.induced(&victim).is_err());
     assert!(coil.induced_coaxial(Point2::new(0.0, 0.1), 1.0).is_err());
     assert!(coil.at(&[Point2::new(-0.01, 0.0)]).is_err());
+}
+
+/// The map of |B̂| outside a round wire follows Ampère's law, B = μ0·Î/(2π·r), at any frequency.
+#[test]
+fn the_flux_density_map_follows_amperes_law() {
+    let (radius, r_return, current) = (1e-3, 2e-2, 5.0);
+    let model = round_wire(radius, r_return, 5.8e7, 1.0, 1.0).unwrap();
+    for f in [0.0, 1e5] {
+        let map = model
+            .field_map(f, 0, FieldQuantity::FluxDensity, current, None)
+            .unwrap();
+        assert_eq!(map.unit, "T");
+        let mut seen = 0;
+        for (t, b) in map.triangles.iter().zip(&map.values) {
+            let [x, y] = [|p: Point2| p.x, |p: Point2| p.y]
+                .map(|c| t.iter().map(|&v| c(map.nodes[v as usize])).sum::<f64>() / 3.0);
+            let r = x.hypot(y);
+            if r > 1.2 * radius && r < 0.9 * r_return {
+                let want = MU0 * current / (2.0 * PI * r);
+                assert!((b / want - 1.0).abs() < 0.05, "{f} Hz, {r} m: {b} {want}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 100, "{seen}");
+    }
 }
