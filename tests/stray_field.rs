@@ -42,8 +42,8 @@ fn pair(x: f64, y: f64) -> [f64; 2] {
     [p[0] - m[0], p[1] - m[1]]
 }
 
-fn solved(refinement: u32) -> StrayField {
-    let model = busbar_pair(W, T, G, COPPER, 1.0, 1.0).unwrap();
+fn solved(fineness: f64, refinement: u32) -> StrayField {
+    let model = busbar_pair(W, T, G, COPPER, 1.0, fineness).unwrap();
     model.stray_field(0.0, refinement, 100.0).unwrap()
 }
 
@@ -64,7 +64,7 @@ fn closed_form_of_the_pair_far_away() {
 fn field_of_a_busbar_pair() {
     let mut errors = Vec::new();
     for refinement in [0, 1] {
-        let s = solved(refinement);
+        let s = solved(1.0, refinement);
         let mut worst = 0.0f64;
         for (from, to) in [
             (Point2::new(25e-3, 1e-3), Point2::new(0.4, 1e-3)),
@@ -125,7 +125,7 @@ fn loops_around_a_busbar_pair_converge() {
     let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
     let errors: Vec<f64> = (0..3)
         .map(|r| {
-            let s = solved(r);
+            let s = solved(0.5, r);
             let e = loops
                 .iter()
                 .zip(&want)
@@ -181,7 +181,7 @@ fn two_wires_in_closed_form() {
 
 /// Coil of 10 turns with the mean radius `r` (m) and a thin square cross-section.
 fn ring(r: f64) -> AxisymmetricInductanceModel {
-    let h = 0.05 * r;
+    let h = 0.1 * r;
     let coil = CoaxialCoil {
         r_min: r - h,
         r_max: r + h,
@@ -284,7 +284,7 @@ fn resistance_and_inductance_of_a_wide_pair() {
 fn bad_input_is_an_error() {
     assert!(busbar_pair(0.0, T, G, COPPER, 1.0, 1.0).is_err());
     assert!(busbar_pair(W, T, f64::NAN, COPPER, 1.0, 1.0).is_err());
-    let s = solved(0);
+    let s = solved(0.5, 0);
     let (a, b) = (Point2::new(0.03, 0.0), Point2::new(0.1, 0.0));
     assert!(s.along(a, a, 5).is_err());
     assert!(s.along(a, b, 1).is_err());
