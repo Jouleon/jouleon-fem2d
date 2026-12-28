@@ -180,9 +180,9 @@ fn segment_flux(
 /// relative permittivity `eps_r`, zero strip thickness (`strip_thickness` must be 0 m).
 ///
 /// Errors ([`Error::InvalidParameter`]): w, h or ε_r not finite and > 0, h/w above 200 or w/h
-/// above 1000 (often a wrong length unit), a strip thickness other than 0 m (not supported yet),
-/// fineness out of (0, 16] or too high for the ratio of the sizes (above about a million
-/// triangles).
+/// above 1000 (often a wrong length unit; a real conductor that wide is a
+/// [`super::parallel_plate`]), a strip thickness other than 0 m (not supported yet), fineness
+/// out of (0, 16] or too high for the ratio of the sizes (above about a million triangles).
 pub fn microstrip(
     width: f64,
     height: f64,
@@ -199,11 +199,19 @@ pub fn microstrip(
              {strip_thickness} m"
         )));
     }
-    if height > MAX_HEIGHT_TO_WIDTH * width || width > MAX_WIDTH_TO_HEIGHT * height {
+    if width > MAX_WIDTH_TO_HEIGHT * height {
+        // Real for a laminated busbar or a pair of power planes, and there the fringing field
+        // that the other template leaves out is small.
         return Err(Error::InvalidParameter(format!(
-            "microstrip: width {width} m and height {height} m differ too much for a mesh \
-             (height/width at most {MAX_HEIGHT_TO_WIDTH}, width/height at most \
-             {MAX_WIDTH_TO_HEIGHT}); check that both are in m"
+            "microstrip: width {width} m is more than {MAX_WIDTH_TO_HEIGHT} times the height \
+             {height} m; check that both are in m, and use parallel_plate for a conductor that \
+             wide (its error, the missing fringing field, is below 1 %)"
+        )));
+    }
+    if height > MAX_HEIGHT_TO_WIDTH * width {
+        return Err(Error::InvalidParameter(format!(
+            "microstrip: height {height} m is more than {MAX_HEIGHT_TO_WIDTH} times the width \
+             {width} m, too much for a mesh; check that both are in m"
         )));
     }
     let model = build(width, height, eps_r, fineness, DOMAIN_RADIUS_FACTOR)?;
@@ -716,6 +724,9 @@ mod tests {
             let e = microstrip(w, h, 0.0, 4.4, 1.0).unwrap_err().to_string();
             assert!(e.contains("check that both are in m"), "{e}");
         }
+        // A real busbar can be that wide: the message names the template that fits.
+        let e = microstrip(0.1, 50e-6, 0.0, 4.4, 1.0).unwrap_err();
+        assert!(e.to_string().contains("use parallel_plate"), "{e}");
         // Inside the limits, but with too fine a mesh for the ratio.
         let e = microstrip(1e-3, 0.2, 0.0, 4.4, 16.0).unwrap_err();
         assert!(e.to_string().contains("use a smaller fineness"), "{e}");
