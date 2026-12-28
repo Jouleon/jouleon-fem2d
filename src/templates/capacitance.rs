@@ -233,13 +233,17 @@ pub fn concentric_shells(
     })
 }
 
+/// Largest height of the layers of [`parallel_plate`] in units of the width (dimensionless):
+/// 1e4 takes a second, 1e5 minutes.
+const MAX_STACK_TO_WIDTH: f64 = 1e4;
+
 /// Parallel plates of width `width` (m) with a stack of dielectric `layers`
 /// (thickness in m, ε_r), bottom up, between a grounded bottom plate and the top plate
 /// (conductor 0). The sides x = 0 and x = width are insulating (Neumann, ∂φ/∂n = 0), so there
 /// is no fringing field. Closed form: 1/C' = Σ_k t_k/(ε0·ε_r,k·w).
 ///
 /// Errors ([`Error::InvalidParameter`]): no layer, a width, thickness or ε_r not finite and
-/// > 0, fineness out of range.
+/// > 0, a stack more than 10 000 times as high as it is wide, fineness out of range.
 pub fn parallel_plate(
     width: f64,
     layers: &[(f64, f64)],
@@ -268,6 +272,13 @@ pub fn parallel_plate(
         eps.push((MaterialId(id), e));
         y += t;
         t_min = t_min.min(t);
+    }
+    // A long chain of elements: the iterations of the solver grow with its length.
+    if y > MAX_STACK_TO_WIDTH * width {
+        return Err(Error::InvalidParameter(format!(
+            "parallel_plate: the layers are {y} m high at a width of {width} m (at most \
+             {MAX_STACK_TO_WIDTH} times the width); check that both are in m"
+        )));
     }
     // Electrode plates as thick as the thinnest layer: their interior is fixed, so they only
     // need to be meshable, not fine.
@@ -438,5 +449,7 @@ mod tests {
         assert!(parallel_plate(0.01, &[], 1.0).is_err());
         assert!(parallel_plate(0.01, &[(-1e-3, 1.0)], 1.0).is_err());
         assert!(parallel_plate(-0.01, &[(1e-3, 1.0)], 1.0).is_err());
+        assert!(parallel_plate(1e-3, &[(9.0, 1.0)], 1.0).is_ok());
+        assert!(parallel_plate(1e-3, &[(9.0, 1.0), (2.0, 1.0)], 1.0).is_err());
     }
 }

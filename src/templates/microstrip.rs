@@ -45,6 +45,21 @@ const C_0: f64 = 299_792_458.0;
 /// Outer radius of the quarter-disk domain in units of (h + w/2).
 const DOMAIN_RADIUS_FACTOR: f64 = 20.0;
 
+/// Largest height to width ratio h/w (dimensionless). The mesh grows in proportion to it (the
+/// strip edge sets the element size along the whole interface): h/w = 200 gives 0.2 million
+/// triangles and takes seconds, h/w = 1000 has no result after 45 s. The closed form ends
+/// earlier (Hammerstad & Jensen 1980: 0.01 ≤ w/h ≤ 100).
+const MAX_HEIGHT_TO_WIDTH: f64 = 200.0;
+
+/// Largest width to height ratio w/h (dimensionless), as [`MAX_HEIGHT_TO_WIDTH`]: 1000 (a
+/// 50 mm busbar 50 µm above its return plane) gives 0.7 million triangles.
+const MAX_WIDTH_TO_HEIGHT: f64 = 1000.0;
+
+/// Largest number of polygon vertices of the half model (count). The mesh has 23 to 74
+/// triangles per vertex, so this is about a million triangles; a fineness of 16 at the usual
+/// ratios needs 16 000.
+const MAX_OUTLINE_POINTS: usize = 30_000;
+
 /// Uniform refinements that are part of the template mesh: the quality mesher grades the
 /// triangles away from the boundary features too quickly for the field around a narrow strip,
 /// one uniform refinement brings the default mesh within about 0.4 % of Hammerstad–Jensen.
@@ -164,8 +179,10 @@ fn segment_flux(
 /// Microstrip template: strip `width` w (m) on a substrate of thickness `height` h (m) and
 /// relative permittivity `eps_r`, zero strip thickness (`strip_thickness` must be 0 m).
 ///
-/// Errors ([`Error::InvalidParameter`]): w, h or ε_r not finite and > 0, a strip thickness
-/// other than 0 m (not supported yet), fineness out of (0, 16].
+/// Errors ([`Error::InvalidParameter`]): w, h or ε_r not finite and > 0, h/w above 200 or w/h
+/// above 1000 (often a wrong length unit), a strip thickness other than 0 m (not supported yet),
+/// fineness out of (0, 16] or too high for the ratio of the sizes (above about a million
+/// triangles).
 pub fn microstrip(
     width: f64,
     height: f64,
@@ -182,7 +199,28 @@ pub fn microstrip(
              {strip_thickness} m"
         )));
     }
-    build(width, height, eps_r, fineness, DOMAIN_RADIUS_FACTOR)
+    if height > MAX_HEIGHT_TO_WIDTH * width || width > MAX_WIDTH_TO_HEIGHT * height {
+        return Err(Error::InvalidParameter(format!(
+            "microstrip: width {width} m and height {height} m differ too much for a mesh \
+             (height/width at most {MAX_HEIGHT_TO_WIDTH}, width/height at most \
+             {MAX_WIDTH_TO_HEIGHT}); check that both are in m"
+        )));
+    }
+    let model = build(width, height, eps_r, fineness, DOMAIN_RADIUS_FACTOR)?;
+    let points: usize = model
+        .geometry
+        .regions
+        .iter()
+        .map(|r| r.outer.vertices().len())
+        .sum();
+    if points > MAX_OUTLINE_POINTS {
+        return Err(Error::InvalidParameter(format!(
+            "microstrip: fineness {fineness} with width {width} m and height {height} m needs \
+             {points} points along the outlines (limit {MAX_OUTLINE_POINTS}); use a smaller \
+             fineness"
+        )));
+    }
+    Ok(model)
 }
 
 /// The template with the domain radius R ≥ `radius_factor`·(h + w/2): a core quarter disk of
@@ -669,6 +707,31 @@ mod tests {
         let eps_eff = (er + 1.0) / 2.0 + (er - 1.0) / 2.0 * (1.0 + 10.0 / u).powf(-a * b);
         let c_air = 1.0 / (C_0 * z01);
         (eps_eff * c_air, c_air, eps_eff, z01 / eps_eff.sqrt())
+    }
+
+    #[test]
+    fn sizes_in_mixed_units_are_an_error_and_not_a_long_run() {
+        // jouleon/jouleon-fem2d#11: a height of 1 mm given as 1 (m), and the width as 1.9 (m).
+        for (w, h) in [(1.9e-3, 1.0), (1.9e-3, 2.0), (1.9, 1e-3), (1e-9, 1e9)] {
+            let e = microstrip(w, h, 0.0, 4.4, 1.0).unwrap_err().to_string();
+            assert!(e.contains("check that both are in m"), "{e}");
+        }
+        // Inside the limits, but with too fine a mesh for the ratio.
+        let e = microstrip(1e-3, 0.2, 0.0, 4.4, 16.0).unwrap_err();
+        assert!(e.to_string().contains("use a smaller fineness"), "{e}");
+        assert!(microstrip(1.9e-3, 1e-3, 0.0, 4.4, 16.0).is_ok());
+        assert!(microstrip(1e-3, 0.2, 0.0, 4.4, 1.0).is_ok());
+        assert!(microstrip(50e-3, 50e-6, 0.0, 4.4, 1.0).is_ok());
+    }
+
+    #[test]
+    fn matches_hammerstad_jensen_at_the_end_of_its_range() {
+        // w/h = 0.01, near the height limit of the template.
+        let (w, h, er) = (1e-3, 0.1, 4.4);
+        let r = microstrip(w, h, 0.0, er, 0.25).unwrap().solve().unwrap();
+        let (c, _, _, z0) = hammerstad_jensen(w, h, er);
+        assert!((r.c_f_per_m / c - 1.0).abs() < 0.02, "{} {c}", r.c_f_per_m);
+        assert!((r.z0_ohm / z0 - 1.0).abs() < 0.02, "{} {z0}", r.z0_ohm);
     }
 
     #[test]
