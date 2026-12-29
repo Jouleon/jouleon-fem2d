@@ -4,7 +4,7 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.2.0] - 2026-12-29
 
 ### Added
 
@@ -20,6 +20,12 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 - Every solve checks the true residual at the end. A singular model, such as a heated body without cooling, is an
   error at every mesh size; at some sizes it gave a temperature of 1e12 °C.
 - `SolveProgress::iteration` counts the reports of a factorisation, or the iterations of an iterative solve.
+
+## [3.1.4] - 2026-12-28
+
+### Changed
+
+- Pin jouleon-core 3.13.0.
 
 ## [3.1.3] - 2026-12-28
 
