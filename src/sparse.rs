@@ -251,6 +251,18 @@ pub enum Preconditioner {
     Ic0,
 }
 
+/// Largest ‖b − A·x‖₂/‖b‖₂ of a solution whose updated residual has met its tolerance
+/// (dimensionless). On a solvable system rounding errors keep the two residuals together within
+/// about 1e-16 times the condition number (1e-10 on fine meshes). In a singular system, such as a
+/// part of the mesh without a boundary condition, a free constant of about 1e12 times the solution
+/// gets into x and the true residual is far above this limit.
+const TRUE_RESIDUAL_LIMIT: f64 = 1e-6;
+
+/// Whether the true residual `norm` = ‖b − A·x‖₂ fits a solve to `rel_tol` for ‖b‖₂ = `b_norm`.
+fn residual_ok(norm: f64, b_norm: f64, rel_tol: f64) -> bool {
+    norm <= TRUE_RESIDUAL_LIMIT.max(10.0 * rel_tol) * b_norm
+}
+
 /// Result of [`solve_pcg`]: the solution and the number of iterations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CgSolution {
@@ -267,6 +279,9 @@ pub(crate) trait Scalar:
     const ZERO: Self;
     /// Whether `self` is a usable pivot relative to the magnitude `reference` of a_ii.
     fn pivot_ok(self, reference: f64) -> bool;
+    /// [`Scalar::pivot_ok`] for a complete factorisation of a matrix with a positive definite real
+    /// part: every pivot of it has a positive real part too, so another one is a rounding error.
+    fn pivot_definite(self, reference: f64) -> bool;
     fn scaled(self, f: f64) -> Self;
     fn magnitude(self) -> f64;
 }
@@ -275,6 +290,9 @@ impl Scalar for f64 {
     const ZERO: Self = 0.0;
     fn pivot_ok(self, reference: f64) -> bool {
         self.is_finite() && self > 1e-12 * reference
+    }
+    fn pivot_definite(self, reference: f64) -> bool {
+        self.pivot_ok(reference)
     }
     fn scaled(self, f: f64) -> Self {
         self * f
@@ -289,6 +307,9 @@ impl Scalar for Complex64 {
     fn pivot_ok(self, reference: f64) -> bool {
         let m = self.norm();
         m.is_finite() && m > 1e-12 * reference
+    }
+    fn pivot_definite(self, reference: f64) -> bool {
+        self.norm().is_finite() && self.re > 1e-12 * reference
     }
     fn scaled(self, f: f64) -> Self {
         self * f
@@ -469,7 +490,8 @@ impl RealPrecond {
 ///
 /// Errors: [`Error::InvalidParameter`] for a size mismatch, non-finite `b` or a bad tolerance;
 /// [`Error::SingularMatrix`] for a non-positive diagonal entry or a breakdown (pᵀAp ≤ 0, the
-/// matrix is not positive definite); [`Error::NoConvergence`] when the tolerance is not
+/// matrix is not positive definite) or a solution that misses b by far because the matrix is
+/// singular to working precision; [`Error::NoConvergence`] when the tolerance is not
 /// reached within the iteration limit.
 pub fn solve_cg(a: &CsrMatrix, b: &[f64], options: &CgOptions) -> Result<Vec<f64>> {
     unobserved(1, |t| solve_cg_tracked(a, b, options, t))
@@ -587,6 +609,16 @@ pub(crate) fn pcg_tracked(
         }
         let r_norm = dot(&r, &r).sqrt();
         if r_norm <= tol {
+            a.mul_into(&x, &mut ap);
+            let true_norm = b
+                .iter()
+                .zip(&ap)
+                .map(|(b, y)| (b - y).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if !residual_ok(true_norm, b_norm, options.rel_tol) {
+                return Err(Error::SingularMatrix);
+            }
             return Ok(CgSolution { x, iterations: it });
         }
         tracker.report(residual_fraction(r_norm / b_norm, options.rel_tol), it)?;
@@ -712,7 +744,8 @@ pub struct ComplexSolution {
 /// (Hermitian norm of the recursively updated residual).
 ///
 /// Errors: [`Error::InvalidParameter`] for a size mismatch, non-finite b or a bad tolerance;
-/// [`Error::SingularMatrix`] for a zero diagonal entry or a breakdown (pᵀA·p = 0);
+/// [`Error::SingularMatrix`] for a zero diagonal entry, a breakdown (pᵀA·p = 0) or a matrix that is
+/// singular to working precision;
 /// [`Error::NoConvergence`] when the tolerance is not reached within the iteration limit.
 pub fn solve_cocg(
     a: &ComplexCsrMatrix,
@@ -917,6 +950,14 @@ pub(crate) fn cocg_tracked(
         }
         let r2 = norm2(&r_re, &r_im);
         if r2 <= tol2 {
+            a.mul_into(&x_re, &x_im, &mut q_re, &mut q_im);
+            for i in 0..n {
+                q_re[i] -= b_re[i];
+                q_im[i] -= b_im[i];
+            }
+            if !residual_ok(norm2(&q_re, &q_im).sqrt(), b_norm, options.rel_tol) {
+                return Err(Error::SingularMatrix);
+            }
             return Ok(ComplexSolution {
                 re: x_re,
                 im: x_im,
@@ -1010,6 +1051,70 @@ mod tests {
             let i = (k + 1) as f64;
             let exact = i * ((n + 1) as f64 - i) / 2.0;
             assert!((xi - exact).abs() < 1e-9 * exact, "{k}: {xi} vs {exact}");
+        }
+    }
+
+    /// Two separate square grids of m×m unknowns with couplings 0.1 to 1.9; only the first one has a
+    /// boundary condition (coupling 1 to a fixed value along one edge), so the constant of the
+    /// second one is free and the matrix is singular.
+    fn two_squares(m: usize, second_fixed: bool) -> Vec<(usize, usize, f64)> {
+        let mut t = Vec::new();
+        for part in 0..2 {
+            let at = |i: usize, j: usize| part * m * m + i * m + j;
+            for i in 0..m {
+                for j in 0..m {
+                    if i == 0 && (part == 0 || second_fixed) {
+                        t.push((at(i, j), at(i, j), 1.0));
+                    }
+                    let right = (j + 1 < m).then(|| at(i, j + 1));
+                    let below = (i + 1 < m).then(|| at(i + 1, j));
+                    for other in [right, below].into_iter().flatten() {
+                        let v = at(i, j);
+                        let g = 0.1 + 0.3 * ((3 * v + other) % 7) as f64;
+                        t.extend([(v, v, g), (other, other, g)]);
+                        t.extend([(v, other, -g), (other, v, -g)]);
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn singular_systems_are_errors() {
+        for m in [3, 10, 30] {
+            let n = 2 * m * m;
+            // Heat in every unknown: without a boundary condition it has nowhere to go. The first
+            // unknowns get more, so that b is not a multiple of a grid symmetry.
+            let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 7) as f64).collect();
+            let options = CgOptions {
+                rel_tol: 1e-11,
+                max_iter: Some(200),
+            };
+            for fixed in [true, false] {
+                let t = two_squares(m, fixed);
+                let a = CsrMatrix::from_triplets(n, t.clone()).unwrap();
+                let c = ComplexCsrMatrix::from_triplets(
+                    n,
+                    t.iter().map(|&(i, j, v)| (i, j, v, 0.0)).collect(),
+                )
+                .unwrap();
+                let real = unobserved(1, |t| solve_spd_tracked(&a, &b, &options, t));
+                let complex = unobserved(1, |t| {
+                    let pre = ComplexPrecond::automatic(&c, &mut None, t)?;
+                    cocg_tracked(&c, &b, &vec![0.0; n], &options, &pre, t)
+                });
+                if fixed {
+                    assert!(real.is_ok() && complex.is_ok(), "{m}");
+                    continue;
+                }
+                for e in [real.err(), complex.err()] {
+                    assert!(
+                        matches!(e, Some(Error::SingularMatrix | Error::NoConvergence { .. })),
+                        "{m}: {e:?}"
+                    );
+                }
+            }
         }
     }
 

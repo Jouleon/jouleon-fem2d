@@ -528,7 +528,7 @@ impl<T: Scalar> Factor<T> {
     /// done in [0, 1] and the number of the call (from 1) and can end the factorisation with an
     /// error (cancel).
     ///
-    /// Returns `None` when a pivot is not usable ([`Scalar::pivot_ok`]); the caller then uses an
+    /// Returns `None` when a pivot is not usable ([`Scalar::pivot_definite`]); the caller then uses an
     /// iterative method.
     pub(crate) fn new(
         analysis: &Arc<Analysis>,
@@ -698,7 +698,7 @@ fn eliminate<T: Scalar>(m: &mut [T], size: usize, pivots: usize, magnitude: &[f6
             }
             // Below the diagonal the column still holds L·D of this pivot until here.
             let d = column[j];
-            if !d.pivot_ok(magnitude[j]) {
+            if !d.pivot_definite(magnitude[j]) {
                 return false;
             }
             for v in &mut column[j + 1..] {
