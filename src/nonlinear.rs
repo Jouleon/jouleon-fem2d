@@ -524,7 +524,7 @@ pub fn solve_nonlinear(
     options: &NewtonOptions,
 ) -> Result<NonlinearSolution> {
     let s = setup(problem)?;
-    solve_with(problem.linear.mesh, &s, currents, None, options, &mut None)
+    solve_with(problem.linear.mesh, &s, currents, None, options, &mut None).map(|(sol, _)| sol)
 }
 
 /// [`solve_nonlinear`] for an axisymmetric problem. The result holds whole-body values:
@@ -538,9 +538,10 @@ pub fn solve_nonlinear_axisymmetric(
     options: &NewtonOptions,
 ) -> Result<NonlinearSolution> {
     let s = setup_axisymmetric(problem)?;
-    solve_with(problem.linear.mesh, &s, currents, None, options, &mut None)
+    solve_with(problem.linear.mesh, &s, currents, None, options, &mut None).map(|(sol, _)| sol)
 }
 
+/// The solution and, per coil, the tangent dA/dI on the free vertices at this state.
 #[allow(clippy::needless_range_loop)]
 fn solve_with(
     mesh: &Mesh,
@@ -549,7 +550,7 @@ fn solve_with(
     start: Option<Vec<f64>>,
     options: &NewtonOptions,
     analysis: &mut Option<Arc<Analysis>>,
-) -> Result<NonlinearSolution> {
+) -> Result<(NonlinearSolution, Vec<Vec<f64>>)> {
     check_options(options)?;
     let nc = s.loads.len();
     if currents.len() != nc || currents.iter().any(|c| !c.is_finite()) {
@@ -570,11 +571,13 @@ fn solve_with(
     let jac = s.tangent(&state)?;
     let pre = unobserved(1, |t| RealPrecond::automatic(&jac, analysis, t))?;
     let mut l = vec![vec![0.0; nc]; nc];
+    let mut tangents = Vec::with_capacity(nc);
     for j in 0..nc {
         let x = linear_solve(&jac, &pre, &s.loads[j], &mut cg)?;
         for i in 0..nc {
             l[i][j] = dot(&s.loads[i], &x);
         }
+        tangents.push(x);
     }
     for i in 0..nc {
         for j in 0..i {
@@ -585,7 +588,7 @@ fn solve_with(
     }
     let af = s.full(&state.a);
     let elements_beyond_table = s.elements_beyond_table(mesh, &af);
-    Ok(NonlinearSolution {
+    let solution = NonlinearSolution {
         flux_linkage_wb_per_m: s.loads_full.iter().map(|g| dot(g, &af)).collect(),
         a_wb_per_m: af,
         l_differential_h_per_m: l,
@@ -594,12 +597,14 @@ fn solve_with(
         cg_iterations: cg,
         relative_residual: rel,
         elements_beyond_table,
-    })
+    };
+    Ok((solution, tangents))
 }
 
 /// L(I) table of coil `coil` (index into the coils of the problem) at the currents
 /// `currents` (A per turn, finite), the other coils carrying no current. Each point starts
-/// Newton from the previous solution scaled by the current ratio (continuation).
+/// Newton from the previous solution moved along its tangent dA/dI (continuation with a tangent predictor, E. L.
+/// Allgower, K. Georg, "Numerical Continuation Methods", Springer 1990, ch. 2).
 ///
 /// Errors ([`Error::InvalidParameter`]): no current, a non-finite current, `coil` out of
 /// range, and the errors of [`solve_nonlinear`].
@@ -646,16 +651,21 @@ fn curve_with(
         newton_iterations: 0,
         cg_iterations: 0,
     };
-    let mut prev: Option<(f64, Vec<f64>)> = None;
+    // Current, solution and tangent dA/dI of the previous point.
+    let mut prev: Option<(f64, Vec<f64>, Vec<f64>)> = None;
     let mut analysis = None;
     for &i in currents {
         let mut c = vec![0.0; nc];
         c[coil] = i;
-        let start = match &prev {
-            Some((ip, a)) if *ip != 0.0 => Some(a.iter().map(|v| v * i / ip).collect::<Vec<f64>>()),
-            _ => None,
-        };
-        let sol = solve_with(mesh, s, &c, start, options, &mut analysis)?;
+        let start = prev.as_ref().map(|(ip, a, d)| -> Vec<f64> {
+            if *ip != 0.0 && i / ip < 0.5 {
+                // Far back towards 0 A or beyond it: the field is odd in the current, so scaling is closer.
+                a.iter().map(|a| a * i / ip).collect()
+            } else {
+                a.iter().zip(d).map(|(a, d)| a + (i - ip) * d).collect()
+            }
+        });
+        let (sol, mut tangents) = solve_with(mesh, s, &c, start, options, &mut analysis)?;
         out.newton_iterations += sol.newton_iterations;
         out.cg_iterations += sol.cg_iterations;
         let psi = sol.flux_linkage_wb_per_m[coil];
@@ -667,7 +677,8 @@ fn curve_with(
             l_differential_h_per_m: l_diff,
             elements_beyond_table: sol.elements_beyond_table,
         });
-        prev = Some((i, s.free.iter().map(|&v| sol.a_wb_per_m[v]).collect()));
+        let a = s.free.iter().map(|&v| sol.a_wb_per_m[v]).collect();
+        prev = Some((i, a, tangents.swap_remove(coil)));
     }
     Ok(out)
 }
