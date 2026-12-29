@@ -53,7 +53,7 @@ fn solve(
             from: Point2::new(x, 0.0),
             to: Point2::new(x, 1.0),
         },
-        condition: condition.clone(),
+        condition: *condition,
     };
     let edges = [edge(0.0), edge(2.0)];
     solve_thermal(&ThermalProblem {
