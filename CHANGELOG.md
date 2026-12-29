@@ -4,7 +4,7 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.2.3] - unreleased
+## [3.2.3] - 2026-12-29
 
 ### Changed
 
