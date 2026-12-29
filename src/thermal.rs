@@ -20,7 +20,7 @@
 //! length L the boundary mass matrix h·∫λ_iλ_j ds = h·L/6·[[2, 1], [1, 2]] with the load
 //! h·T_amb·∫λ_i ds = h·T_amb·L/2. Fixed temperatures are eliminated
 //! ([`crate::poisson::solve_dirichlet`]); the system matrix is symmetric positive definite and
-//! is solved by Jacobi-preconditioned CG ([`crate::sparse::solve_cg`]). Temperatures enter
+//! is factorised and solved with the residual test of CG ([`crate::sparse`]). Temperatures enter
 //! the equations only through differences, so solving in °C is exact.
 //!
 //! **Heat flow.** The heat leaving the domain through a convective boundary is
@@ -66,7 +66,7 @@ use crate::geometry::{MaterialId, Point2, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Observer, Tracker};
 use crate::poisson::solve_dirichlet_tracked;
-use crate::sparse::{solve_cg_tracked, CgOptions, CsrMatrix};
+use crate::sparse::{solve_spd_tracked, CgOptions, CsrMatrix};
 
 /// Reference temperature of σ_20 in °C.
 pub const T_REF_C: f64 = 20.0;
@@ -386,7 +386,7 @@ pub(crate) fn solve_thermal_in(
         .collect();
     let options = CgOptions::default();
     let temps = if bnd.fixed.is_empty() {
-        solve_cg_tracked(&a, &b, &options, tracker)?
+        solve_spd_tracked(&a, &b, &options, tracker)?
     } else {
         solve_dirichlet_tracked(&a, &b, &bnd.fixed, &bnd.fixed_values, &options, tracker)?
     };

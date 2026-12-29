@@ -39,7 +39,7 @@ use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Tracker};
-use crate::poisson::{assemble_stiffness, solve_dirichlet_counted, solve_dirichlet_tracked};
+use crate::poisson::{assemble_stiffness, solve_dirichlet_tracked, DirichletSystem};
 use crate::sparse::CgOptions;
 
 /// One series part of a coil: a conductor area with a number of turns and a direction.
@@ -169,10 +169,9 @@ pub fn inductance_matrix(problem: &MagnetostaticProblem<'_>) -> Result<Inductanc
     let mut energy = Vec::with_capacity(nc);
     let options = CgOptions::default();
     let mut cg_iterations = 0;
+    let system = unobserved(1, |t| DirichletSystem::new(&k, &fixed, t))?;
     for j in 0..nc {
-        let (a, it) = unobserved(1, |t| {
-            solve_dirichlet_counted(&k, &loads[j], &fixed, &zeros, &options, t)
-        })?;
+        let (a, it) = unobserved(1, |t| system.solve(&loads[j], &zeros, &options, t))?;
         cg_iterations += it;
         for i in 0..nc {
             l[i][j] = dot(&loads[i], &a);

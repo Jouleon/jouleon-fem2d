@@ -9,7 +9,8 @@
 //!   maximum area), region tagging, uniform (red) refinement (P5-FEM-00, P5-FEM-01).
 //! - [`fe`]: P1 triangle (shape-function gradients, element stiffness), degree-4 quadrature.
 //! - [`sparse`]: CSR matrix, conjugate gradients and COCG with the IC(0) (default) or Jacobi
-//!   preconditioner (V20-FEM-01).
+//!   preconditioner (V20-FEM-01); the formulations use a complete sparse factorisation (nested
+//!   dissection, multifrontal; module `direct`) with these solvers as residual test and fallback.
 //! - [`poisson`]: assembly and Dirichlet solve of −∇·(k∇u) = f, L2/H1 error norms.
 //! - [`verification`]: manufactured-solution convergence studies (P5-FEM-01), observed order
 //!   and Richardson extrapolation of refinement studies (P5-AI-05).
@@ -18,7 +19,7 @@
 //! - [`magnetostatics`]: F2 planar with current-driven (solid or stranded) conductors,
 //!   inductance matrix by flux linkage, DC resistance (P5-FEM-03).
 //! - [`eddy`]: F3 time-harmonic eddy currents with current-driven solid conductors, R_ac(f),
-//!   L(f), complex COCG solve (P5-FEM-04).
+//!   L(f), complex symmetric solve (P5-FEM-04).
 //! - [`current_flow`]: F1 planar stationary current flow, resistance between two electrodes
 //!   (P5-FEM-07).
 //! - [`templates`]: parametric models (coax, concentric shells, parallel plate, coax loop,
@@ -60,6 +61,7 @@ pub mod constants;
 pub mod current_flow;
 pub mod custom;
 pub(crate) mod decimate;
+pub(crate) mod direct;
 pub mod dxf;
 pub mod eddy;
 pub mod electrostatics;

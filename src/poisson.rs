@@ -7,8 +7,9 @@
 //! Weak form: find u_h in V_h with u_h = g at the Dirichlet vertices and
 //! ∫ k∇u_h·∇v dA = ∫ f·v dA for every test function v that vanishes there.
 //! Dirichlet values are imposed by elimination (the fixed unknowns are moved to the right-hand
-//! side), so the reduced matrix stays symmetric positive definite and is solved by
-//! [`crate::sparse::solve_cg`].
+//! side), so the reduced matrix stays symmetric positive definite. It is factorised (nested dissection,
+//! see [`crate::sparse`]) and solved by one or two preconditioned CG iterations; very large
+//! systems use [`crate::sparse::solve_cg`].
 //!
 //! Reference: Brenner & Scott, *The Mathematical Theory of Finite Element Methods*, 3rd ed.,
 //! §0.4, §3.1, §5.4.
@@ -19,7 +20,7 @@ use crate::fe::{barycentric_point, P1Element, TRI_QUAD_DEG4};
 use crate::geometry::Point2;
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Tracker};
-use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, Preconditioner, RealPrecond};
+use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, RealPrecond};
 
 /// Assembles the global P1 stiffness matrix of −∇·(k∇u) with the constant coefficient
 /// `coeff[t]` on triangle t (unit of the coefficient, e.g. F/m for ε). Size: number of vertices.
@@ -98,7 +99,7 @@ pub fn solve_dirichlet(
     })
 }
 
-/// As [`solve_dirichlet`], reporting the CG iterations to `tracker`.
+/// As [`solve_dirichlet`], reporting the progress to `tracker`.
 pub(crate) fn solve_dirichlet_tracked(
     k: &CsrMatrix,
     b: &[f64],
@@ -107,19 +108,12 @@ pub(crate) fn solve_dirichlet_tracked(
     options: &CgOptions,
     tracker: &mut Tracker<'_>,
 ) -> Result<Vec<f64>> {
-    Ok(solve_dirichlet_counted(k, b, fixed, values, options, tracker)?.0)
+    check_sizes(k.size(), b, fixed, values)?;
+    let system = DirichletSystem::new(k, fixed, tracker)?;
+    Ok(system.solve(b, values, options, tracker)?.0)
 }
 
-/// As [`solve_dirichlet_tracked`], also returning the PCG iterations (count).
-pub(crate) fn solve_dirichlet_counted(
-    k: &CsrMatrix,
-    b: &[f64],
-    fixed: &[usize],
-    values: &[f64],
-    options: &CgOptions,
-    tracker: &mut Tracker<'_>,
-) -> Result<(Vec<f64>, usize)> {
-    let n = k.size();
+fn check_sizes(n: usize, b: &[f64], fixed: &[usize], values: &[f64]) -> Result<()> {
     if b.len() != n || fixed.len() != values.len() {
         return Err(Error::InvalidParameter(format!(
             "size mismatch: matrix {n}, load {}, fixed {}, values {}",
@@ -128,58 +122,127 @@ pub(crate) fn solve_dirichlet_counted(
             values.len()
         )));
     }
-    if fixed.is_empty() {
-        return Err(Error::SingularMatrix);
-    }
-    let mut u = vec![0.0; n];
-    let mut is_fixed = vec![false; n];
     for (&i, &v) in fixed.iter().zip(values) {
         if i >= n || !v.is_finite() {
             return Err(Error::InvalidParameter(format!(
                 "Dirichlet vertex {i} (value {v}) is out of range or not finite"
             )));
         }
-        if is_fixed[i] && u[i] != v {
-            return Err(Error::InvalidParameter(format!(
-                "vertex {i} is fixed to two different values"
-            )));
-        }
-        is_fixed[i] = true;
-        u[i] = v;
     }
-    // Free unknowns are numbered in vertex order.
-    let mut free_index = vec![usize::MAX; n];
-    let mut free = Vec::new();
-    for i in 0..n {
-        if !is_fixed[i] {
-            free_index[i] = free.len();
-            free.push(i);
+    Ok(())
+}
+
+/// The system K·u = b with a given set of Dirichlet vertices, prepared once for any number of
+/// loads and Dirichlet values (several coils or conductors, time steps).
+#[derive(Debug)]
+pub(crate) struct DirichletSystem<'a> {
+    k: &'a CsrMatrix,
+    fixed: Vec<usize>,
+    /// Number among the free vertices (vertex order), `usize::MAX` for a fixed vertex.
+    free_index: Vec<usize>,
+    free: Vec<usize>,
+    /// Matrix of the free vertices with its preconditioner; `None` when every vertex is fixed.
+    reduced: Option<(CsrMatrix, RealPrecond)>,
+}
+
+impl<'a> DirichletSystem<'a> {
+    /// Reduces `k` to the free vertices and factorises it.
+    ///
+    /// Errors: as [`solve_dirichlet`] for the matrix and the vertex list.
+    pub(crate) fn new(
+        k: &'a CsrMatrix,
+        fixed: &[usize],
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
+        let n = k.size();
+        if fixed.is_empty() {
+            return Err(Error::SingularMatrix);
         }
-    }
-    let mut triplets = Vec::with_capacity(k.nnz());
-    let mut rhs = Vec::with_capacity(free.len());
-    for (fi, &i) in free.iter().enumerate() {
-        let mut r = b[i];
-        for (j, v) in k.row(i) {
-            if is_fixed[j] {
-                r -= v * u[j];
-            } else {
-                triplets.push((fi, free_index[j], v));
+        let mut is_fixed = vec![false; n];
+        for &i in fixed {
+            if i >= n {
+                return Err(Error::InvalidParameter(format!(
+                    "Dirichlet vertex {i} is out of range"
+                )));
+            }
+            is_fixed[i] = true;
+        }
+        // Free unknowns are numbered in vertex order.
+        let mut free_index = vec![usize::MAX; n];
+        let mut free = Vec::new();
+        for i in 0..n {
+            if !is_fixed[i] {
+                free_index[i] = free.len();
+                free.push(i);
             }
         }
-        rhs.push(r);
-    }
-    let mut iterations = 0;
-    if !free.is_empty() {
-        let kf = CsrMatrix::from_triplets(free.len(), triplets)?;
-        let pre = RealPrecond::new(&kf, Preconditioner::Ic0)?;
-        let sol = pcg_tracked(&kf, &rhs, options, &pre, tracker)?;
-        iterations = sol.iterations;
+        let mut triplets = Vec::with_capacity(k.nnz());
         for (fi, &i) in free.iter().enumerate() {
-            u[i] = sol.x[fi];
+            triplets.extend(
+                k.row(i)
+                    .filter(|&(j, _)| !is_fixed[j])
+                    .map(|(j, v)| (fi, free_index[j], v)),
+            );
         }
+        let reduced = if free.is_empty() {
+            None
+        } else {
+            let kf = CsrMatrix::from_triplets(free.len(), triplets)?;
+            let pre = RealPrecond::automatic(&kf, &mut None, tracker)?;
+            Some((kf, pre))
+        };
+        Ok(Self {
+            k,
+            fixed: fixed.to_vec(),
+            free_index,
+            free,
+            reduced,
+        })
     }
-    Ok((u, iterations))
+
+    /// The vertex values for the load `b` and the Dirichlet values `values` (in the order of the
+    /// fixed vertices), and the PCG iterations (count).
+    ///
+    /// Errors: as [`solve_dirichlet`].
+    pub(crate) fn solve(
+        &self,
+        b: &[f64],
+        values: &[f64],
+        options: &CgOptions,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<(Vec<f64>, usize)> {
+        let n = self.k.size();
+        check_sizes(n, b, &self.fixed, values)?;
+        let mut u = vec![0.0; n];
+        let mut set = vec![false; n];
+        for (&i, &v) in self.fixed.iter().zip(values) {
+            if set[i] && u[i] != v {
+                return Err(Error::InvalidParameter(format!(
+                    "vertex {i} is fixed to two different values"
+                )));
+            }
+            set[i] = true;
+            u[i] = v;
+        }
+        let Some((kf, pre)) = &self.reduced else {
+            return Ok((u, 0));
+        };
+        let rhs: Vec<f64> = self
+            .free
+            .iter()
+            .map(|&i| {
+                self.k
+                    .row(i)
+                    .filter(|&(j, _)| self.free_index[j] == usize::MAX)
+                    .fold(b[i], |r, (j, v)| r - v * u[j])
+            })
+            .collect();
+        let sol = pcg_tracked(kf, &rhs, options, pre, tracker)?;
+        for (&i, x) in self.free.iter().zip(&sol.x) {
+            u[i] = *x;
+        }
+        Ok((u, sol.iterations))
+    }
 }
 
 /// Error norms of a P1 solution `u_h` (nodal values) against an exact solution:

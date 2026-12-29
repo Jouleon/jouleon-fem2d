@@ -19,7 +19,7 @@ use jouleon_core::Error;
 use jouleon_fem2d::constants::MU_0;
 use jouleon_fem2d::templates::{
     bar, busbar, coax_capacitance, coax_inductance, microstrip, rac_sweep, rac_sweep_observed,
-    round_wire,
+    rac_sweep_with, round_wire,
 };
 use jouleon_fem2d::{Control, FieldQuantity, SolveProgress};
 
@@ -78,6 +78,31 @@ fn sweep_progress_is_monotone_and_results_unchanged() {
     assert!(steps.windows(2).all(|w| w[1] >= w[0]));
     assert_eq!(*steps.last().unwrap(), 20);
     assert_eq!(pts[..3], rac_sweep(&model, &freqs[..3], 0).unwrap()[..]);
+}
+
+#[test]
+fn sweep_with_foreign_solves_equals_the_sweep() {
+    // 0 Hz, a frequency twice, not sorted: the caller gets 0 first and then the positive ones.
+    let model = round_wire(1e-3, 4e-3, SIGMA, 1.0, 0.25).unwrap();
+    let freqs = [1e5, 0.0, 1e4, 1e5];
+    let got = rac_sweep_with(&freqs, |needed| {
+        assert_eq!(needed, [0.0, 1e5, 1e4, 1e5]);
+        needed.iter().map(|&f| model.solve(f, 0)).collect()
+    })
+    .unwrap();
+    assert_eq!(got, rac_sweep(&model, &freqs, 0).unwrap());
+    // Wrong number of results, an error of the caller, and bad frequencies before any solve.
+    for count in [0, 1, 3] {
+        let r = rac_sweep_with(&[1e4], |_| {
+            (0..count).map(|_| model.solve(0.0, 0)).collect()
+        });
+        assert!(matches!(r, Err(Error::InvalidParameter(_))), "{count}");
+    }
+    let r = rac_sweep_with(&freqs, |_| Err(Error::Cancelled));
+    assert_eq!(r, Err(Error::Cancelled));
+    for bad in [&[][..], &[-1.0], &[f64::NAN]] {
+        assert!(rac_sweep_with(bad, |_| panic!("no solve expected")).is_err());
+    }
 }
 
 /// Hammerstad & Jensen, IEEE MTT-S Digest 1980, pp. 407–409, eqs. (2)–(4), zero strip

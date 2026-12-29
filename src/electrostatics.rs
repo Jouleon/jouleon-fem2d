@@ -39,7 +39,7 @@ use crate::constants::EPSILON_0;
 use crate::geometry::{MaterialId, RegionId};
 use crate::mesh::Mesh;
 use crate::observe::{unobserved, Tracker};
-use crate::poisson::{assemble_stiffness, solve_dirichlet, solve_dirichlet_tracked};
+use crate::poisson::{assemble_stiffness, solve_dirichlet_tracked, DirichletSystem};
 use crate::sparse::CgOptions;
 
 /// Electrostatic problem on a planar mesh.
@@ -115,12 +115,13 @@ fn capacitance_in(
     let mut c = vec![vec![0.0; nc]; nc];
     let mut energy = Vec::with_capacity(nc);
     let options = CgOptions::default();
+    let system = unobserved(1, |t| DirichletSystem::new(&k, &fixed, t))?;
     for j in 0..nc {
         let values: Vec<f64> = fixed
             .iter()
             .map(|&v| if owner[v] == Some(j) { 1.0 } else { 0.0 })
             .collect();
-        let phi = solve_dirichlet(&k, &b, &fixed, &values, &options)?;
+        let (phi, _) = unobserved(1, |t| system.solve(&b, &values, &options, t))?;
         let r = k.mul_vec(&phi)?;
         for (i, verts) in conductor_vertices.iter().enumerate() {
             c[i][j] = verts.iter().map(|&v| r[v]).sum();

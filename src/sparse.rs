@@ -26,11 +26,61 @@
 //! complex", IEEE Trans. Magn. 26 (1990) 706–708 (COCG).
 
 use std::ops::{Add, Div, Mul, Sub};
+use std::sync::Arc;
 
 use jouleon_core::{Error, Result};
 use num_complex::Complex64;
 
+use crate::direct::{Analysis, Factor, MAX_FACTOR_BYTES};
 use crate::observe::{residual_fraction, unobserved, Observer, Tracker};
+
+/// Compressed rows (row starts, columns, values) of an `n`×`n` matrix from (row, column, value)
+/// contributions with indices < `n`; `add` sums duplicates in the order of the contributions.
+///
+/// The contributions are first distributed over the rows by counting, then every (short) row is
+/// sorted: O(entries) instead of one sort over all contributions.
+fn compress<V: Copy>(
+    n: usize,
+    entries: impl ExactSizeIterator<Item = (usize, usize, V)> + Clone,
+    add: impl Fn(V, V) -> V,
+) -> (Vec<usize>, Vec<usize>, Vec<V>) {
+    let mut start = vec![0; n + 1];
+    for (i, _, _) in entries.clone() {
+        start[i + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut next = start.clone();
+    let mut by_row: Vec<(usize, usize)> = vec![(0, 0); entries.len()];
+    let mut values = Vec::with_capacity(entries.len());
+    for (k, (i, j, v)) in entries.enumerate() {
+        by_row[next[i]] = (j, k);
+        next[i] += 1;
+        values.push(v);
+    }
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    row_ptr.push(0);
+    let mut cols: Vec<usize> = Vec::new();
+    let mut vals: Vec<V> = Vec::new();
+    for i in 0..n {
+        let row = &mut by_row[start[i]..start[i + 1]];
+        // (column, number of the contribution): the order of duplicates is kept.
+        row.sort_unstable();
+        let first = cols.len();
+        for &(j, k) in row.iter() {
+            if cols.len() > first && cols[cols.len() - 1] == j {
+                let last = vals.len() - 1;
+                vals[last] = add(vals[last], values[k]);
+            } else {
+                cols.push(j);
+                vals.push(values[k]);
+            }
+        }
+        row_ptr.push(cols.len());
+    }
+    (row_ptr, cols, vals)
+}
 
 /// Square sparse matrix in compressed sparse row format. Entries are in the unit of the
 /// assembled operator (e.g. S, F or 1/H for the stiffness matrices).
@@ -46,7 +96,7 @@ impl CsrMatrix {
     /// Builds an `n`×`n` matrix from (row, column, value) triplets; duplicates are summed.
     ///
     /// Errors ([`Error::InvalidParameter`]): an index ≥ `n` or a non-finite value.
-    pub fn from_triplets(n: usize, mut triplets: Vec<(usize, usize, f64)>) -> Result<Self> {
+    pub fn from_triplets(n: usize, triplets: Vec<(usize, usize, f64)>) -> Result<Self> {
         if let Some(&(i, j, v)) = triplets
             .iter()
             .find(|&&(i, j, v)| i >= n || j >= n || !v.is_finite())
@@ -55,24 +105,7 @@ impl CsrMatrix {
                 "matrix entry ({i}, {j}) = {v} is out of range or not finite for size {n}"
             )));
         }
-        triplets.sort_unstable_by_key(|a| (a.0, a.1));
-        let mut row_ptr = vec![0; n + 1];
-        let mut cols = Vec::with_capacity(triplets.len());
-        let mut vals: Vec<f64> = Vec::with_capacity(triplets.len());
-        let mut last: Option<(usize, usize)> = None;
-        for (i, j, v) in triplets {
-            if last == Some((i, j)) {
-                *vals.last_mut().expect("entry pushed before") += v;
-            } else {
-                cols.push(j);
-                vals.push(v);
-                row_ptr[i + 1] += 1;
-                last = Some((i, j));
-            }
-        }
-        for i in 0..n {
-            row_ptr[i + 1] += row_ptr[i];
-        }
+        let (row_ptr, cols, vals) = compress(n, triplets.iter().copied(), |a, b| a + b);
         Ok(Self {
             n,
             row_ptr,
@@ -143,6 +176,55 @@ impl CsrMatrix {
     }
 }
 
+/// A matrix that is assembled many times from contributions at the same places (time steps,
+/// Newton steps): the places are searched once, afterwards the values are only added up.
+#[derive(Debug, Clone)]
+pub(crate) struct FixedPattern {
+    /// Matrix with the pattern and the values 0.
+    empty: CsrMatrix,
+    /// Index of every contribution in the stored entries.
+    places: Vec<usize>,
+}
+
+impl FixedPattern {
+    /// Pattern of the contributions at the (row, column) pairs `at` of an `n`×`n` matrix.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): an index ≥ `n`.
+    pub(crate) fn new(n: usize, at: impl Iterator<Item = (usize, usize)> + Clone) -> Result<Self> {
+        let empty = CsrMatrix::from_triplets(n, at.clone().map(|(i, j)| (i, j, 0.0)).collect())?;
+        let places = at
+            .map(|(i, j)| {
+                let row = empty.row_ptr[i]..empty.row_ptr[i + 1];
+                // Every pair is stored: the matrix was built from the same list.
+                row.start + empty.cols[row].partition_point(|&c| c < j)
+            })
+            .collect();
+        Ok(Self { empty, places })
+    }
+
+    /// The matrix with the contributions `values`, in the order of the pairs of
+    /// [`FixedPattern::new`].
+    ///
+    /// Errors ([`Error::InvalidParameter`]): another number of values, a non-finite sum.
+    pub(crate) fn matrix(&self, values: impl Iterator<Item = f64>) -> Result<CsrMatrix> {
+        let mut a = self.empty.clone();
+        let mut values = values;
+        let mut count = 0;
+        for (&k, v) in self.places.iter().zip(&mut values) {
+            a.vals[k] += v;
+            count += 1;
+        }
+        count += values.count();
+        if count != self.places.len() || a.vals.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidParameter(format!(
+                "matrix assembly: {count} contributions for {} places, or a value is not finite",
+                self.places.len()
+            )));
+        }
+        Ok(a)
+    }
+}
+
 /// Options for [`solve_cg`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CgOptions {
@@ -171,6 +253,18 @@ pub enum Preconditioner {
     Ic0,
 }
 
+/// Largest ‖b − A·x‖₂/‖b‖₂ of a solution whose updated residual has met its tolerance
+/// (dimensionless). On a solvable system rounding errors keep the two residuals together within
+/// about 1e-16 times the condition number (1e-10 on fine meshes). In a singular system, such as a
+/// part of the mesh without a boundary condition, a free constant of about 1e12 times the solution
+/// gets into x and the true residual is far above this limit.
+const TRUE_RESIDUAL_LIMIT: f64 = 1e-6;
+
+/// Whether the true residual `norm` = ‖b − A·x‖₂ fits a solve to `rel_tol` for ‖b‖₂ = `b_norm`.
+fn residual_ok(norm: f64, b_norm: f64, rel_tol: f64) -> bool {
+    norm <= TRUE_RESIDUAL_LIMIT.max(10.0 * rel_tol) * b_norm
+}
+
 /// Result of [`solve_pcg`]: the solution and the number of iterations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CgSolution {
@@ -187,6 +281,9 @@ pub(crate) trait Scalar:
     const ZERO: Self;
     /// Whether `self` is a usable pivot relative to the magnitude `reference` of a_ii.
     fn pivot_ok(self, reference: f64) -> bool;
+    /// [`Scalar::pivot_ok`] for a complete factorisation of a matrix with a positive definite real
+    /// part: every pivot of it has a positive real part too, so another one is a rounding error.
+    fn pivot_definite(self, reference: f64) -> bool;
     fn scaled(self, f: f64) -> Self;
     fn magnitude(self) -> f64;
 }
@@ -195,6 +292,9 @@ impl Scalar for f64 {
     const ZERO: Self = 0.0;
     fn pivot_ok(self, reference: f64) -> bool {
         self.is_finite() && self > 1e-12 * reference
+    }
+    fn pivot_definite(self, reference: f64) -> bool {
+        self.pivot_ok(reference)
     }
     fn scaled(self, f: f64) -> Self {
         self * f
@@ -209,6 +309,9 @@ impl Scalar for Complex64 {
     fn pivot_ok(self, reference: f64) -> bool {
         let m = self.norm();
         m.is_finite() && m > 1e-12 * reference
+    }
+    fn pivot_definite(self, reference: f64) -> bool {
+        self.norm().is_finite() && self.re > 1e-12 * reference
     }
     fn scaled(self, f: f64) -> Self {
         self * f
@@ -315,7 +418,12 @@ impl<T: Scalar> Ldl0<T> {
 pub(crate) enum RealPrecond {
     Jacobi(Vec<f64>),
     Ldl(Ldl0<f64>),
+    Direct(Factor<f64>),
 }
+
+/// Share of the progress of a linear solve that the complete factorisation reports; the CG
+/// iterations report the rest.
+const FACTOR_SHARE: f64 = 0.9;
 
 impl RealPrecond {
     /// Prepares `kind` for `a`. Errors: [`Error::SingularMatrix`] for a diagonal entry that
@@ -341,8 +449,41 @@ impl RealPrecond {
         Ok(Self::Jacobi(diag.iter().map(|d| 1.0 / d).collect()))
     }
 
+    /// The complete factor of `a` ([`crate::direct`]), or the default incomplete one when the
+    /// complete one would need too much memory, breaks down, or `a` is not symmetric. `cache` keeps the analysis of the
+    /// pattern for the next matrix. Errors: those of [`RealPrecond::new`], a stop of the
+    /// observer.
+    pub(crate) fn automatic(
+        a: &CsrMatrix,
+        cache: &mut Option<Arc<Analysis>>,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
+        Self::automatic_within(MAX_FACTOR_BYTES, a, cache, tracker)
+    }
+
+    /// [`RealPrecond::automatic`] with the memory limit `limit` in bytes.
+    fn automatic_within(
+        limit: usize,
+        a: &CsrMatrix,
+        cache: &mut Option<Arc<Analysis>>,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
+        let analysis = Analysis::cached(cache, &a.row_ptr, &a.cols);
+        if let Some(analysis) = analysis.filter(|x| x.bytes::<f64>() <= limit) {
+            let mut report = |done, call| tracker.report(FACTOR_SHARE * done, call);
+            if let Some(f) = Factor::new(&analysis, |k| a.vals[k], &mut report)? {
+                return Ok(Self::Direct(f));
+            }
+        }
+        Self::new(a, Preconditioner::default())
+    }
+
     fn apply(&self, r: &[f64], z: &mut [f64]) {
         match self {
+            Self::Direct(f) => {
+                z.copy_from_slice(r);
+                f.apply(z);
+            }
             Self::Jacobi(inv) => {
                 for i in 0..r.len() {
                     z[i] = r[i] * inv[i];
@@ -361,7 +502,8 @@ impl RealPrecond {
 ///
 /// Errors: [`Error::InvalidParameter`] for a size mismatch, non-finite `b` or a bad tolerance;
 /// [`Error::SingularMatrix`] for a non-positive diagonal entry or a breakdown (pᵀAp ≤ 0, the
-/// matrix is not positive definite); [`Error::NoConvergence`] when the tolerance is not
+/// matrix is not positive definite) or a solution that misses b by far because the matrix is
+/// singular to working precision; [`Error::NoConvergence`] when the tolerance is not
 /// reached within the iteration limit.
 pub fn solve_cg(a: &CsrMatrix, b: &[f64], options: &CgOptions) -> Result<Vec<f64>> {
     unobserved(1, |t| solve_cg_tracked(a, b, options, t))
@@ -405,6 +547,19 @@ pub(crate) fn solve_cg_tracked(
 ) -> Result<Vec<f64>> {
     check_rhs(a.size(), b, options)?;
     let pre = RealPrecond::new(a, Preconditioner::Ic0)?;
+    Ok(pcg_tracked(a, b, options, &pre, tracker)?.x)
+}
+
+/// As [`solve_cg_tracked`], with the complete factorisation where it is possible
+/// ([`RealPrecond::automatic`]).
+pub(crate) fn solve_spd_tracked(
+    a: &CsrMatrix,
+    b: &[f64],
+    options: &CgOptions,
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<f64>> {
+    check_rhs(a.size(), b, options)?;
+    let pre = RealPrecond::automatic(a, &mut None, tracker)?;
     Ok(pcg_tracked(a, b, options, &pre, tracker)?.x)
 }
 
@@ -466,6 +621,16 @@ pub(crate) fn pcg_tracked(
         }
         let r_norm = dot(&r, &r).sqrt();
         if r_norm <= tol {
+            a.mul_into(&x, &mut ap);
+            let true_norm = b
+                .iter()
+                .zip(&ap)
+                .map(|(b, y)| (b - y).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if !residual_ok(true_norm, b_norm, options.rel_tol) {
+                return Err(Error::SingularMatrix);
+            }
             return Ok(CgSolution { x, iterations: it });
         }
         tracker.report(residual_fraction(r_norm / b_norm, options.rel_tol), it)?;
@@ -499,7 +664,7 @@ impl ComplexCsrMatrix {
     /// duplicates are summed.
     ///
     /// Errors ([`Error::InvalidParameter`]): an index ≥ `n` or a non-finite value.
-    pub fn from_triplets(n: usize, mut triplets: Vec<(usize, usize, f64, f64)>) -> Result<Self> {
+    pub fn from_triplets(n: usize, triplets: Vec<(usize, usize, f64, f64)>) -> Result<Self> {
         if let Some(&(i, j, a, b)) = triplets
             .iter()
             .find(|&&(i, j, a, b)| i >= n || j >= n || !a.is_finite() || !b.is_finite())
@@ -508,27 +673,9 @@ impl ComplexCsrMatrix {
                 "matrix entry ({i}, {j}) = {a} + j{b} is out of range or not finite for size {n}"
             )));
         }
-        triplets.sort_unstable_by_key(|a| (a.0, a.1));
-        let mut row_ptr = vec![0; n + 1];
-        let mut cols = Vec::with_capacity(triplets.len());
-        let mut re: Vec<f64> = Vec::with_capacity(triplets.len());
-        let mut im: Vec<f64> = Vec::with_capacity(triplets.len());
-        let mut last: Option<(usize, usize)> = None;
-        for (i, j, a, b) in triplets {
-            if last == Some((i, j)) {
-                *re.last_mut().expect("entry pushed before") += a;
-                *im.last_mut().expect("entry pushed before") += b;
-            } else {
-                cols.push(j);
-                re.push(a);
-                im.push(b);
-                row_ptr[i + 1] += 1;
-                last = Some((i, j));
-            }
-        }
-        for i in 0..n {
-            row_ptr[i + 1] += row_ptr[i];
-        }
+        let entries = triplets.iter().map(|&(i, j, a, b)| (i, j, (a, b)));
+        let (row_ptr, cols, vals) = compress(n, entries, |x, y| (x.0 + y.0, x.1 + y.1));
+        let (re, im) = vals.into_iter().unzip();
         Ok(Self {
             n,
             row_ptr,
@@ -609,7 +756,8 @@ pub struct ComplexSolution {
 /// (Hermitian norm of the recursively updated residual).
 ///
 /// Errors: [`Error::InvalidParameter`] for a size mismatch, non-finite b or a bad tolerance;
-/// [`Error::SingularMatrix`] for a zero diagonal entry or a breakdown (pᵀA·p = 0);
+/// [`Error::SingularMatrix`] for a zero diagonal entry, a breakdown (pᵀA·p = 0) or a matrix that is
+/// singular to working precision;
 /// [`Error::NoConvergence`] when the tolerance is not reached within the iteration limit.
 pub fn solve_cocg(
     a: &ComplexCsrMatrix,
@@ -669,6 +817,7 @@ pub(crate) enum ComplexPrecond {
     /// Inverse diagonal 1/d = conj(d)/|d|², (re, im).
     Jacobi(Vec<f64>, Vec<f64>),
     Ldl(Ldl0<Complex64>),
+    Direct(Factor<Complex64>),
 }
 
 impl ComplexPrecond {
@@ -704,7 +853,47 @@ impl ComplexPrecond {
         ))
     }
 
+    /// The complete factor of `a`, or the default incomplete one (as
+    /// [`RealPrecond::automatic`]).
+    pub(crate) fn automatic(
+        a: &ComplexCsrMatrix,
+        cache: &mut Option<Arc<Analysis>>,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
+        Self::automatic_within(MAX_FACTOR_BYTES, a, cache, tracker)
+    }
+
+    /// [`ComplexPrecond::automatic`] with the memory limit `limit` in bytes.
+    fn automatic_within(
+        limit: usize,
+        a: &ComplexCsrMatrix,
+        cache: &mut Option<Arc<Analysis>>,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
+        let analysis = Analysis::cached(cache, &a.row_ptr, &a.cols);
+        if let Some(analysis) = analysis.filter(|x| x.bytes::<Complex64>() <= limit) {
+            let mut report = |done, call| tracker.report(FACTOR_SHARE * done, call);
+            let value = |k: usize| Complex64::new(a.re[k], a.im[k]);
+            if let Some(f) = Factor::new(&analysis, value, &mut report)? {
+                return Ok(Self::Direct(f));
+            }
+        }
+        Self::new(a, Preconditioner::default())
+    }
+
     fn apply(&self, r_re: &[f64], r_im: &[f64], z_re: &mut [f64], z_im: &mut [f64]) {
+        let solve = |factor: &dyn Fn(&mut [Complex64]), z_re: &mut [f64], z_im: &mut [f64]| {
+            let mut z: Vec<Complex64> = r_re
+                .iter()
+                .zip(r_im)
+                .map(|(&a, &b)| Complex64::new(a, b))
+                .collect();
+            factor(&mut z);
+            for (i, v) in z.iter().enumerate() {
+                z_re[i] = v.re;
+                z_im[i] = v.im;
+            }
+        };
         match self {
             Self::Jacobi(inv_re, inv_im) => {
                 for i in 0..r_re.len() {
@@ -712,18 +901,8 @@ impl ComplexPrecond {
                     z_im[i] = r_re[i] * inv_im[i] + r_im[i] * inv_re[i];
                 }
             }
-            Self::Ldl(f) => {
-                let mut z: Vec<Complex64> = r_re
-                    .iter()
-                    .zip(r_im)
-                    .map(|(&a, &b)| Complex64::new(a, b))
-                    .collect();
-                f.apply(&mut z);
-                for (i, v) in z.iter().enumerate() {
-                    z_re[i] = v.re;
-                    z_im[i] = v.im;
-                }
-            }
+            Self::Ldl(f) => solve(&|z| f.apply(z), z_re, z_im),
+            Self::Direct(f) => solve(&|z| f.apply(z), z_re, z_im),
         }
     }
 }
@@ -793,6 +972,14 @@ pub(crate) fn cocg_tracked(
         }
         let r2 = norm2(&r_re, &r_im);
         if r2 <= tol2 {
+            a.mul_into(&x_re, &x_im, &mut q_re, &mut q_im);
+            for i in 0..n {
+                q_re[i] -= b_re[i];
+                q_im[i] -= b_im[i];
+            }
+            if !residual_ok(norm2(&q_re, &q_im).sqrt(), b_norm, options.rel_tol) {
+                return Err(Error::SingularMatrix);
+            }
             return Ok(ComplexSolution {
                 re: x_re,
                 im: x_im,
@@ -887,6 +1074,135 @@ mod tests {
             let exact = i * ((n + 1) as f64 - i) / 2.0;
             assert!((xi - exact).abs() < 1e-9 * exact, "{k}: {xi} vs {exact}");
         }
+    }
+
+    /// Two separate square grids of m×m unknowns with couplings 0.1 to 1.9; only the first one has a
+    /// boundary condition (coupling 1 to a fixed value along one edge), so the constant of the
+    /// second one is free and the matrix is singular.
+    fn two_squares(m: usize, second_fixed: bool) -> Vec<(usize, usize, f64)> {
+        let mut t = Vec::new();
+        for part in 0..2 {
+            let at = |i: usize, j: usize| part * m * m + i * m + j;
+            for i in 0..m {
+                for j in 0..m {
+                    if i == 0 && (part == 0 || second_fixed) {
+                        t.push((at(i, j), at(i, j), 1.0));
+                    }
+                    let right = (j + 1 < m).then(|| at(i, j + 1));
+                    let below = (i + 1 < m).then(|| at(i + 1, j));
+                    for other in [right, below].into_iter().flatten() {
+                        let v = at(i, j);
+                        let g = 0.1 + 0.3 * ((3 * v + other) % 7) as f64;
+                        t.extend([(v, v, g), (other, other, g)]);
+                        t.extend([(v, other, -g), (other, v, -g)]);
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn singular_systems_are_errors() {
+        for m in [3, 10, 30] {
+            let n = 2 * m * m;
+            // Heat in every unknown: without a boundary condition it has nowhere to go. The first
+            // unknowns get more, so that b is not a multiple of a grid symmetry.
+            let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 7) as f64).collect();
+            let options = CgOptions {
+                rel_tol: 1e-11,
+                max_iter: Some(200),
+            };
+            for fixed in [true, false] {
+                let t = two_squares(m, fixed);
+                let a = CsrMatrix::from_triplets(n, t.clone()).unwrap();
+                let c = ComplexCsrMatrix::from_triplets(
+                    n,
+                    t.iter().map(|&(i, j, v)| (i, j, v, 0.0)).collect(),
+                )
+                .unwrap();
+                let real = unobserved(1, |t| solve_spd_tracked(&a, &b, &options, t));
+                let complex = unobserved(1, |t| {
+                    let pre = ComplexPrecond::automatic(&c, &mut None, t)?;
+                    cocg_tracked(&c, &b, &vec![0.0; n], &options, &pre, t)
+                });
+                if fixed {
+                    assert!(real.is_ok() && complex.is_ok(), "{m}");
+                    continue;
+                }
+                for e in [real.err(), complex.err()] {
+                    assert!(
+                        matches!(e, Some(Error::SingularMatrix | Error::NoConvergence { .. })),
+                        "{m}: {e:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_pattern_equals_the_assembly_from_triplets() {
+        // Entry (1, 1) from two contributions, entry (0, 2) with the sum 0.
+        let at = [(1, 1), (0, 0), (2, 0), (1, 1), (0, 2), (2, 2)];
+        let p = FixedPattern::new(3, at.iter().copied()).unwrap();
+        for scale in [1.0, -2.5] {
+            let v = [1.0, 2.0, 3.0, 4.0, 0.0, 6.0].map(|v| scale * v);
+            let t = at.iter().zip(v).map(|(&(i, j), v)| (i, j, v)).collect();
+            assert_eq!(
+                p.matrix(v.into_iter()).unwrap(),
+                CsrMatrix::from_triplets(3, t).unwrap()
+            );
+        }
+        for count in [5, 7] {
+            assert!(p.matrix((0..count).map(f64::from)).is_err(), "{count}");
+        }
+        assert!(p
+            .matrix([1.0, 1.0, 1.0, 1.0, 1.0, f64::INFINITY].into_iter())
+            .is_err());
+        assert!(FixedPattern::new(2, at.iter().copied()).is_err());
+    }
+
+    #[test]
+    fn without_a_complete_factor_the_incomplete_one_solves() {
+        // Limit of 0 bytes, and an indefinite matrix, whose factorisation meets a negative pivot.
+        let m = 12;
+        let n = 2 * m * m;
+        let t = two_squares(m, true);
+        let complex = |t: &[(usize, usize, f64)]| {
+            let t = t.iter().map(|&(i, j, v)| (i, j, v, 0.5 * v)).collect();
+            ComplexCsrMatrix::from_triplets(n, t).unwrap()
+        };
+        let a = CsrMatrix::from_triplets(n, t.clone()).unwrap();
+        let c = complex(&t);
+        let options = CgOptions::default();
+        let (b, zeros) = (vec![1.0; n], vec![0.0; n]);
+        let solve = |limit| {
+            unobserved(1, |t| {
+                let pre = RealPrecond::automatic_within(limit, &a, &mut None, t)?;
+                assert_eq!(matches!(pre, RealPrecond::Direct(_)), limit > 0);
+                let x = pcg_tracked(&a, &b, &options, &pre, t)?.x;
+                let pre = ComplexPrecond::automatic_within(limit, &c, &mut None, t)?;
+                assert_eq!(matches!(pre, ComplexPrecond::Direct(_)), limit > 0);
+                Ok((x, cocg_tracked(&c, &b, &zeros, &options, &pre, t)?))
+            })
+            .unwrap()
+        };
+        let ((x, z), (x_0, z_0)) = (solve(MAX_FACTOR_BYTES), solve(0));
+        let error = |a: &[f64], b: &[f64]| -> f64 {
+            let d = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            d.fold(0.0, f64::max) / b.iter().fold(0.0, |m, b| b.abs().max(m))
+        };
+        assert!(error(&x, &x_0) < 1e-9);
+        assert!(error(&z.re, &z_0.re) < 1e-9 && error(&z.im, &z_0.im) < 1e-9);
+
+        let mut t = t;
+        t.push((n - 1, n - 1, -1.0));
+        let a = CsrMatrix::from_triplets(n, t.clone()).unwrap();
+        let pre = unobserved(1, |o| RealPrecond::automatic(&a, &mut None, o)).unwrap();
+        assert!(!matches!(pre, RealPrecond::Direct(_)));
+        let c = complex(&t);
+        let pre = unobserved(1, |o| ComplexPrecond::automatic(&c, &mut None, o)).unwrap();
+        assert!(!matches!(pre, ComplexPrecond::Direct(_)));
     }
 
     #[test]

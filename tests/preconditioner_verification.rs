@@ -1,16 +1,21 @@
+//! Linear solvers of the field formulations against each other.
+//!
 //! IC(0) preconditioner (V20-FEM-01, issue #194 acceptance 4): on the F3 and F5 templates the
-//! default IC(0) preconditioner gives the results of the Jacobi preconditioner (the solver
+//! IC(0) preconditioner gives the results of the Jacobi preconditioner (the solver
 //! before V20-FEM-01) to 1e-10 and needs far fewer iterations. Both runs stop on the same
 //! residual criterion, so the reference here is the Jacobi solve, not a closed form (the
 //! closed-form checks of these templates are in eddy_verification.rs and f5_verification.rs
-//! and run with the default IC(0)).
+//! and run with the default solver).
+//!
+//! Complete factorisation (the default solver since 3.2.0): the results of the IC(0) solves
+//! within the same limits, with at most two CG iterations per solve.
 
-use jouleon_fem2d::eddy::{solve_eddy_current_with, EddyCurrentProblem};
+use jouleon_fem2d::eddy::{solve_eddy_current, solve_eddy_current_with, EddyCurrentProblem};
 use jouleon_fem2d::sparse::Preconditioner;
 use jouleon_fem2d::templates::{round_wire, slot_conductor, solid_round_wire};
 use jouleon_fem2d::transient::{drive, FieldCircuitDevice, TransientFieldResult};
 
-fn f3(model: &jouleon_fem2d::templates::EddyCurrentModel, f: f64) -> [(f64, f64, usize); 2] {
+fn f3(model: &jouleon_fem2d::templates::EddyCurrentModel, f: f64) -> [(f64, f64, usize); 3] {
     let mesh = model.mesh(f, 0).unwrap();
     let d = model.discretize(f).unwrap();
     let p = EddyCurrentProblem {
@@ -21,8 +26,13 @@ fn f3(model: &jouleon_fem2d::templates::EddyCurrentModel, f: f64) -> [(f64, f64,
         dirichlet: &d.dirichlet,
         frequency: f,
     };
-    [Preconditioner::Jacobi, Preconditioner::Ic0].map(|pc| {
-        let s = solve_eddy_current_with(&p, pc).unwrap();
+    [
+        solve_eddy_current_with(&p, Preconditioner::Jacobi),
+        solve_eddy_current_with(&p, Preconditioner::Ic0),
+        solve_eddy_current(&p),
+    ]
+    .map(|s| {
+        let s = s.unwrap();
         (s.z_ohm_per_m.re, s.z_ohm_per_m.im, s.iterations)
     })
 }
@@ -35,22 +45,29 @@ fn f3_templates_same_impedance_fewer_iterations() {
     let wire = round_wire(1e-3, 3e-3, 5.8e7, 1.0, 1.0).unwrap();
     let slot = slot_conductor(2e-3, 1e-3, 5.8e7, 1.0, 1.0).unwrap();
     for (name, model, f, max_ratio) in [("wire", wire, 1.1e5, 0.5), ("slot", slot, 6.0e4, 0.5)] {
-        let [(jr, ji, jn), (ir, ii, inn)] = f3(&model, f);
+        let [(jr, ji, jn), (ir, ii, inn), (dr, di, dn)] = f3(&model, f);
         assert!((ir / jr - 1.0).abs() < 1e-10, "{name}: R' {ir} vs {jr}");
         assert!((ii / ji - 1.0).abs() < 1e-10, "{name}: ωL' {ii} vs {ji}");
         assert!(
             (inn as f64) < max_ratio * jn as f64,
             "{name}: IC(0) {inn} vs Jacobi {jn} iterations"
         );
+        assert!((dr / ir - 1.0).abs() < 1e-10, "{name}: R' {dr} vs {ir}");
+        assert!((di / ii - 1.0).abs() < 1e-10, "{name}: ωL' {di} vs {ii}");
+        // Two conductors (round wire and return), one or two iterations each.
+        eprintln!("{name}: {jn} {inn} {dn} iterations");
+        assert!(dn <= 4, "{name}: {dn} iterations with the complete factor");
     }
 }
 
-fn f5_run(pc: Preconditioner) -> TransientFieldResult {
+fn f5_run(pc: Option<Preconditioner>) -> TransientFieldResult {
     let model = solid_round_wire(1e-3, 3e-3, 5.8e7, 1.0, 2e4, 0.5, 1.0).unwrap();
     let mesh = model.mesh(0).unwrap();
     let problem = model.problem(&mesh);
     let mut dev = FieldCircuitDevice::new(&problem, 0.0).unwrap();
-    dev.set_preconditioner(pc);
+    if let Some(pc) = pc {
+        dev.set_preconditioner(pc);
+    }
     let h = 2e-6;
     let currents: Vec<Vec<f64>> = (1..=25)
         .map(|k| vec![10.0 * (2.0 * std::f64::consts::PI * 2e4 * k as f64 * h).sin()])
@@ -62,8 +79,8 @@ fn f5_run(pc: Preconditioner) -> TransientFieldResult {
 fn f5_template_same_waveforms_fewer_iterations() {
     // Solid round wire (eddy currents) driven by a 20 kHz sine, 25 steps. Measured: Jacobi
     // 4112 PCG iterations, IC(0) 1339.
-    let j = f5_run(Preconditioner::Jacobi);
-    let ic = f5_run(Preconditioner::Ic0);
+    let j = f5_run(Some(Preconditioner::Jacobi));
+    let ic = f5_run(Some(Preconditioner::Ic0));
     let v_scale = j.voltages_v[0].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     for (a, b) in ic.voltages_v[0].iter().zip(&j.voltages_v[0]) {
         assert!((a - b).abs() < 1e-10 * v_scale, "{a} vs {b}");
@@ -86,5 +103,27 @@ fn f5_template_same_waveforms_fewer_iterations() {
         "IC(0) {} vs Jacobi {}",
         ic.cg_iterations,
         j.cg_iterations
+    );
+}
+
+#[test]
+fn f5_template_same_waveforms_with_the_complete_factor() {
+    // As above, default solver against IC(0): one factorisation for the 25 steps and one or two
+    // iterations per solve (IC(0): 1339 in total). Limits as in the test above.
+    let ic = f5_run(Some(Preconditioner::Ic0));
+    let d = f5_run(None);
+    let within = |x: &[f64], y: &[f64], tol: f64| {
+        let scale = y.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        x.len() == y.len() && x.iter().zip(y).all(|(a, b)| (a - b).abs() < tol * scale)
+    };
+    assert!(within(&d.voltages_v[0], &ic.voltages_v[0], 1e-10));
+    assert!(within(&d.a_wb_per_m, &ic.a_wb_per_m, 1e-9));
+    assert!(within(&d.w_mag_j, &ic.w_mag_j, 1e-10));
+    assert!(within(&d.p_ohm_w, &ic.p_ohm_w, 1e-10));
+    assert!(
+        d.cg_iterations <= 2 * d.pcg_solves,
+        "{} iterations in {} solves",
+        d.cg_iterations,
+        d.pcg_solves
     );
 }

@@ -32,7 +32,7 @@
 //!
 //! **Schur complement** (as F3, [`crate::eddy`]). S = K + M_σ/h is symmetric positive
 //! definite. Per step size the conductor solves X_k = S⁻¹c_k and Y_w = S⁻¹d_w are computed
-//! with the PCG solver ([`crate::sparse`], IC(0) factorised once per step size); per step one
+//! from one factorisation of S per step size ([`crate::sparse`]); per step one
 //! more solve gives the history
 //! A_h = S⁻¹·M_σ·A_old/h. Then A = A_h + Σ X_k·u_k + Σ Y_w·i_w, and the constraints become
 //! the small dense system Q·u = E·i + (C·Y/h)·i + Cᵀ(A_h − A_old)/h with
@@ -104,11 +104,14 @@
 //! circuit); Vlach & Singhal, *Computer Methods for Circuit Analysis and Design*, 2nd ed.,
 //! ch. 13 (companion models).
 
+use std::sync::Arc;
+
 use jouleon_core::circuit::{CompanionDevice, Linearization, MAX_NEWTON_ITERATIONS};
 use jouleon_core::{Error, Result};
 
 use crate::axisymmetric::{psi_elements, PsiElement};
 use crate::bh::BhCurve;
+use crate::direct::Analysis;
 use crate::eddy::{DirichletBoundary, EddyConductor};
 use crate::fe::P1Element;
 use crate::geometry::{MaterialId, RegionId};
@@ -116,7 +119,7 @@ use crate::magnetostatics::CoilPart;
 use crate::mesh::Mesh;
 use crate::nonlinear::{element_tangent, laws, Law};
 use crate::observe::{unobserved, Observer, Tracker};
-use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, Preconditioner, RealPrecond};
+use crate::sparse::{pcg_tracked, CgOptions, CsrMatrix, FixedPattern, Preconditioner, RealPrecond};
 
 /// Relative residual of every PCG solve of the transient (dimensionless).
 const CG_TOL: f64 = 1e-11;
@@ -798,6 +801,42 @@ struct Counts {
     iterations: usize,
 }
 
+/// How the systems S·x = b of a device are solved.
+#[derive(Debug, Clone, Default)]
+struct LinearSolver {
+    /// Preconditioner chosen by the caller; `None`: complete factorisation where possible
+    /// ([`RealPrecond::automatic`]).
+    preconditioner: Option<Preconditioner>,
+    /// Elimination order of the pattern of S (the same for every h and Newton step).
+    analysis: Option<Arc<Analysis>>,
+    /// Places of the contributions K, J_nl and M_σ/h in S.
+    pattern: Option<FixedPattern>,
+}
+
+impl LinearSolver {
+    /// S = K_lin + J_nl + M_σ/h (free vertices); `tangent` holds the triplets of J_nl (empty
+    /// for a linear device; the places are the same in every call).
+    fn system(
+        &mut self,
+        asm: &Assembly,
+        tangent: &[(usize, usize, f64)],
+        h: f64,
+    ) -> Result<CsrMatrix> {
+        let at = |t: &(usize, usize, f64)| (t.0, t.1);
+        let pattern = match self.pattern.take() {
+            Some(p) => p,
+            None => FixedPattern::new(
+                asm.free.len(),
+                asm.k_trip.iter().chain(tangent).chain(&asm.m_trip).map(at),
+            )?,
+        };
+        let stiffness = asm.k_trip.iter().chain(tangent).map(|t| t.2);
+        let s = pattern.matrix(stiffness.chain(asm.m_trip.iter().map(|t| t.2 / h)));
+        self.pattern = Some(pattern);
+        s
+    }
+}
+
 /// Conductor solves and the companion for the system matrix `s` (S = K + M_σ/h, or its
 /// Newton tangent) of step size `h`.
 fn step_data(
@@ -806,33 +845,36 @@ fn step_data(
     first_step: bool,
     h: f64,
     s: CsrMatrix,
-    kind: Preconditioner,
+    solver: &mut LinearSolver,
     counts: &mut Counts,
 ) -> Result<StepData> {
     let nc = asm.c.len();
     let nw = asm.d.len();
     let lz = asm.length_z;
-    let pre = RealPrecond::new(&s, kind)?;
-    let (x, y) = track(tracker, |t| {
+    let (pre, x, y) = track(tracker, |t| {
         if first_step {
             t.begin_step(0)?;
         }
-        let n = nc + nw;
+        let n = nc + nw + 1;
+        let pre = t.part(0, n, |t| match solver.preconditioner {
+            Some(kind) => RealPrecond::new(&s, kind),
+            None => RealPrecond::automatic(&s, &mut solver.analysis, t),
+        })?;
         let mut x = Vec::with_capacity(nc);
         for (k, c) in asm.c.iter().enumerate() {
-            let (v, so, it) = t.part(k, n, |t| solve_from(&s, &pre, c, None, t))?;
+            let (v, so, it) = t.part(1 + k, n, |t| solve_from(&s, &pre, c, None, t))?;
             counts.solves += so;
             counts.iterations += it;
             x.push(v);
         }
         let mut y = Vec::with_capacity(nw);
         for (w, d) in asm.d.iter().enumerate() {
-            let (v, so, it) = t.part(nc + w, n, |t| solve_from(&s, &pre, d, None, t))?;
+            let (v, so, it) = t.part(1 + nc + w, n, |t| solve_from(&s, &pre, d, None, t))?;
             counts.solves += so;
             counts.iterations += it;
             y.push(v);
         }
-        Ok((x, y))
+        Ok((pre, x, y))
     })?;
     // Q_kj = G_k δ_kj − c_kᵀX_j/h.
     let q: Vec<Vec<f64>> = (0..nc)
@@ -1001,7 +1043,7 @@ pub struct FieldCircuitDevice<'a> {
     average_from: f64,
     tracker: Option<Tracker<'a>>,
     accepted: usize,
-    preconditioner: Preconditioner,
+    solver: LinearSolver,
     /// Newton iterate of the field (free vertices, Wb/m) of a non-linear device.
     a_star: Vec<f64>,
     /// Linearisations of the current step (non-linear device).
@@ -1117,7 +1159,7 @@ impl<'a> FieldCircuitDevice<'a> {
             average_from,
             tracker: None,
             accepted: 0,
-            preconditioner: Preconditioner::default(),
+            solver: LinearSolver::default(),
             a_star: vec![0.0; nf],
             step_linearizations: 0,
             k_lin: None,
@@ -1150,11 +1192,12 @@ impl<'a> FieldCircuitDevice<'a> {
         self
     }
 
-    /// Selects the PCG preconditioner (default [`Preconditioner::Ic0`]); it changes the
-    /// iteration count, not the result. Takes effect at the next step size.
+    /// Solves iteratively with this PCG preconditioner instead of the complete factorisation
+    /// (the default, one per step size, with IC(0) as the fallback for very large meshes); it
+    /// changes the iteration count, not the result. Takes effect at the next step size.
     pub fn set_preconditioner(&mut self, preconditioner: Preconditioner) {
-        if preconditioner != self.preconditioner {
-            self.preconditioner = preconditioner;
+        if self.solver.preconditioner != Some(preconditioner) {
+            self.solver.preconditioner = Some(preconditioner);
             self.step = None;
             self.pending = None;
         }
@@ -1210,10 +1253,7 @@ impl<'a> FieldCircuitDevice<'a> {
         if self.step.as_ref().is_some_and(|s| s.h == h) {
             return Ok(());
         }
-        let nf = self.asm.free.len();
-        let mut trip = self.asm.k_trip.clone();
-        trip.extend(self.asm.m_trip.iter().map(|&(i, j, m)| (i, j, m / h)));
-        let s = CsrMatrix::from_triplets(nf, trip)?;
+        let s = self.solver.system(&self.asm, &[], h)?;
         let mut counts = Counts::default();
         let st = step_data(
             &self.asm,
@@ -1221,7 +1261,7 @@ impl<'a> FieldCircuitDevice<'a> {
             self.accepted == 0,
             h,
             s,
-            self.preconditioner,
+            &mut self.solver,
             &mut counts,
         )?;
         self.add_counts(counts);
@@ -1277,12 +1317,8 @@ impl<'a> FieldCircuitDevice<'a> {
     /// at `t` (`t` NaN: no history, only R_eq).
     fn relinearize(&mut self, t: f64, h: f64) -> Result<()> {
         let asm = &self.asm;
-        let nf = asm.free.len();
         let (ja, force, jtrip) = nonlinear_terms(asm, &self.a_star);
-        let mut trip = asm.k_trip.clone();
-        trip.extend(jtrip);
-        trip.extend(asm.m_trip.iter().map(|&(i, j, m)| (i, j, m / h)));
-        let s = CsrMatrix::from_triplets(nf, trip)?;
+        let s = self.solver.system(asm, &jtrip, h)?;
         let mut counts = Counts::default();
         let st = step_data(
             asm,
@@ -1290,7 +1326,7 @@ impl<'a> FieldCircuitDevice<'a> {
             self.accepted == 0,
             h,
             s,
-            self.preconditioner,
+            &mut self.solver,
             &mut counts,
         )?;
         self.rec.newton_iterations += 1;
@@ -1444,8 +1480,14 @@ impl<'a> FieldCircuitDevice<'a> {
             })
             .collect();
         for (tix, (el, tri)) in asm.elements.iter().zip(&asm.triangles).enumerate() {
-            let av = tri.map(|v| a_f[v]);
-            let dv = tri.map(|v| a_f[v] - a_old_f[v]);
+            // Written out: this loop runs over all triangles in every step, and `tri.map` is not
+            // inlined reliably (measured: 1.6 times the run time of a stranded winding).
+            let av = [a_f[tri[0]], a_f[tri[1]], a_f[tri[2]]];
+            let dv = [
+                av[0] - a_old_f[tri[0]],
+                av[1] - a_old_f[tri[1]],
+                av[2] - a_old_f[tri[2]],
+            ];
             let gd = el.gradient(dv);
             match asm.law[tix] {
                 Law::Linear(nu) => {
