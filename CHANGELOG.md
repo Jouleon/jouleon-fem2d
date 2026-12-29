@@ -20,6 +20,7 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 - Every solve checks the true residual at the end. A singular model, such as a heated body without cooling, is an
   error at every mesh size; at some sizes it gave a temperature of 1e12 °C.
 - `SolveProgress::iteration` counts the reports of a factorisation, or the iterations of an iterative solve.
+- Pin jouleon-core 3.13.1.
 
 ## [3.1.4] - 2026-12-28
 
