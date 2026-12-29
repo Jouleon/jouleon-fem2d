@@ -208,11 +208,13 @@ impl FixedPattern {
     /// Errors ([`Error::InvalidParameter`]): another number of values, a non-finite sum.
     pub(crate) fn matrix(&self, values: impl Iterator<Item = f64>) -> Result<CsrMatrix> {
         let mut a = self.empty.clone();
+        let mut values = values;
         let mut count = 0;
-        for (v, &k) in values.zip(&self.places) {
+        for (&k, v) in self.places.iter().zip(&mut values) {
             a.vals[k] += v;
             count += 1;
         }
+        count += values.count();
         if count != self.places.len() || a.vals.iter().any(|v| !v.is_finite()) {
             return Err(Error::InvalidParameter(format!(
                 "matrix assembly: {count} contributions for {} places, or a value is not finite",
@@ -1136,6 +1138,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fixed_pattern_equals_the_assembly_from_triplets() {
+        // Entry (1, 1) from two contributions, entry (0, 2) with the sum 0.
+        let at = [(1, 1), (0, 0), (2, 0), (1, 1), (0, 2), (2, 2)];
+        let p = FixedPattern::new(3, at.iter().copied()).unwrap();
+        for scale in [1.0, -2.5] {
+            let v = [1.0, 2.0, 3.0, 4.0, 0.0, 6.0].map(|v| scale * v);
+            let t = at.iter().zip(v).map(|(&(i, j), v)| (i, j, v)).collect();
+            assert_eq!(
+                p.matrix(v.into_iter()).unwrap(),
+                CsrMatrix::from_triplets(3, t).unwrap()
+            );
+        }
+        for count in [5, 7] {
+            assert!(p.matrix((0..count).map(f64::from)).is_err(), "{count}");
+        }
+        assert!(p
+            .matrix([1.0, 1.0, 1.0, 1.0, 1.0, f64::INFINITY].into_iter())
+            .is_err());
+        assert!(FixedPattern::new(2, at.iter().copied()).is_err());
+    }
+
+    #[test]
+    fn without_a_complete_factor_the_incomplete_one_solves() {
+        // Limit of 0 bytes, and an indefinite matrix, whose factorisation meets a negative pivot.
+        let m = 12;
+        let n = 2 * m * m;
+        let t = two_squares(m, true);
+        let complex = |t: &[(usize, usize, f64)]| {
+            let t = t.iter().map(|&(i, j, v)| (i, j, v, 0.5 * v)).collect();
+            ComplexCsrMatrix::from_triplets(n, t).unwrap()
+        };
+        let a = CsrMatrix::from_triplets(n, t.clone()).unwrap();
+        let c = complex(&t);
+        let options = CgOptions::default();
+        let (b, zeros) = (vec![1.0; n], vec![0.0; n]);
+        let solve = |limit| {
+            unobserved(1, |t| {
+                let pre = RealPrecond::automatic_within(limit, &a, &mut None, t)?;
+                assert_eq!(matches!(pre, RealPrecond::Direct(_)), limit > 0);
+                let x = pcg_tracked(&a, &b, &options, &pre, t)?.x;
+                let pre = ComplexPrecond::automatic_within(limit, &c, &mut None, t)?;
+                assert_eq!(matches!(pre, ComplexPrecond::Direct(_)), limit > 0);
+                Ok((x, cocg_tracked(&c, &b, &zeros, &options, &pre, t)?))
+            })
+            .unwrap()
+        };
+        let ((x, z), (x_0, z_0)) = (solve(MAX_FACTOR_BYTES), solve(0));
+        let error = |a: &[f64], b: &[f64]| -> f64 {
+            let d = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            d.fold(0.0, f64::max) / b.iter().fold(0.0, |m, b| b.abs().max(m))
+        };
+        assert!(error(&x, &x_0) < 1e-9);
+        assert!(error(&z.re, &z_0.re) < 1e-9 && error(&z.im, &z_0.im) < 1e-9);
+
+        let mut t = t;
+        t.push((n - 1, n - 1, -1.0));
+        let a = CsrMatrix::from_triplets(n, t.clone()).unwrap();
+        let pre = unobserved(1, |o| RealPrecond::automatic(&a, &mut None, o)).unwrap();
+        assert!(!matches!(pre, RealPrecond::Direct(_)));
+        let c = complex(&t);
+        let pre = unobserved(1, |o| ComplexPrecond::automatic(&c, &mut None, o)).unwrap();
+        assert!(!matches!(pre, ComplexPrecond::Direct(_)));
     }
 
     #[test]
