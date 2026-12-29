@@ -51,6 +51,11 @@ use crate::sparse::Scalar;
 /// Largest number of unknowns of a leaf of the dissection (count).
 const LEAF_SIZE: usize = 8;
 
+/// Work of one refinement pass of a separator as a multiple of the couplings of the set that it
+/// cuts (count). Passes on 2D meshes stay below it; it keeps the ordering linear for patterns with
+/// large separators or unknowns that are coupled to very many others.
+const REFINE_WORK: usize = 32;
+
 /// Columns eliminated together in the dense kernel (count).
 const BLOCK: usize = 32;
 
@@ -442,8 +447,9 @@ impl Dissection<'_> {
         }
         let mut separator = reached[starts[level]..starts[level + 1]].to_vec();
         let mut weight = [starts[level], total - starts[level + 1]];
+        let couplings: usize = reached.iter().map(|&v| self.neighbours(v).len()).sum();
         for _ in 0..4 {
-            if !self.refine(&mut separator, &mut weight, id) {
+            if !self.refine(&mut separator, &mut weight, id, REFINE_WORK * couplings) {
                 break;
             }
         }
@@ -451,8 +457,16 @@ impl Dissection<'_> {
 
     /// One refinement pass: moves separator unknowns to one side, which pulls their neighbours
     /// on the other side into the separator, and keeps the best state seen. `weight` holds the
-    /// sizes of LOW and HIGH. Returns whether the separator became smaller.
-    fn refine(&mut self, separator: &mut Vec<usize>, weight: &mut [usize; 2], id: usize) -> bool {
+    /// sizes of LOW and HIGH. Ends after looking at `max_work` couplings. Returns whether the
+    /// separator became smaller.
+    fn refine(
+        &mut self,
+        separator: &mut Vec<usize>,
+        weight: &mut [usize; 2],
+        id: usize,
+        max_work: usize,
+    ) -> bool {
+        let mut looked_at = 0;
         self.stamp += 1;
         let pass = self.stamp;
         let total = separator.len() + weight[0] + weight[1];
@@ -463,13 +477,14 @@ impl Dissection<'_> {
         let mut log: Vec<(usize, u8, u8)> = Vec::new();
         let patience = 20 + start_size / 4;
         let mut since_best = 0;
-        while since_best < patience {
+        while since_best < patience && looked_at < max_work {
             let mut choice: Option<(usize, usize, usize, u8)> = None;
             for (k, &v) in separator.iter().enumerate() {
                 if self.moved[v] == pass {
                     continue;
                 }
                 let mut on = [0_usize; 2];
+                looked_at += self.neighbours(v).len();
                 for &w in self.neighbours(v) {
                     if self.set[w] == id && self.side[w] != CUT {
                         on[self.side[w] as usize] += 1;
@@ -950,6 +965,16 @@ mod tests {
         }
         let a = from_edges::<f64>(0, &[], 1.0);
         a.factor().unwrap().apply(&mut []);
+        // A path whose unknowns are also coupled to 20 hubs has no useful cut. The analysis finds
+        // that out in linear time, and the factor is above the memory limit.
+        let n = 10_000;
+        let hubs: Vec<_> = (0..20)
+            .flat_map(|h| (20..n).map(move |i| (h, i, 1.0)))
+            .chain((21..n).map(|i| (i - 1, i, 1.0)))
+            .collect();
+        let a = from_edges(n, &hubs, 0.5);
+        let s = Analysis::new(&a.row_ptr, &a.cols).unwrap();
+        assert!(s.bytes::<f64>() > MAX_FACTOR_BYTES);
         // Many isolated unknowns must not cost n² operations.
         let n = 200_000;
         assert!(from_edges(n, &[], 2.0).error(&vec![1.0; n]) == 0.0);
