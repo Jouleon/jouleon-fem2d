@@ -9,7 +9,7 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 ### Changed
 
 - `inductance_curve` starts each point from the tangent dA/dI of the previous one: about half the Newton steps and 1.5
-  times faster for a table of 12 currents into saturation. The results stay the same.
+  times faster for a table of 12 rising currents into saturation. The results stay the same.
 - Pin jouleon-core 4.0.0.
 
 ## [3.2.2] - 2026-12-29

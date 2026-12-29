@@ -657,11 +657,13 @@ fn curve_with(
     for &i in currents {
         let mut c = vec![0.0; nc];
         c[coil] = i;
-        let start = prev.as_ref().map(|(ip, a, d)| {
-            a.iter()
-                .zip(d)
-                .map(|(a, d)| a + (i - ip) * d)
-                .collect::<Vec<f64>>()
+        let start = prev.as_ref().map(|(ip, a, d)| -> Vec<f64> {
+            if *ip != 0.0 && i / ip < 0.5 {
+                // Far back towards 0 A or beyond it: the field is odd in the current, so scaling is closer.
+                a.iter().map(|a| a * i / ip).collect()
+            } else {
+                a.iter().zip(d).map(|(a, d)| a + (i - ip) * d).collect()
+            }
         });
         let (sol, mut tangents) = solve_with(mesh, s, &c, start, options, &mut analysis)?;
         out.newton_iterations += sol.newton_iterations;
