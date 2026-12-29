@@ -250,6 +250,37 @@ fn gapped_ring_flux_matches_magnetic_circuit() {
     assert!((l6 / dpsi - 1.0).abs() < 1e-3, "{l6} vs {dpsi}");
 }
 
+/// A finely spaced L(I) table: the tangent of one point predicts the next one, so that a point needs at
+/// most four Newton steps on average (nearly six from the scaled previous solution), and the table still reproduces the single solves, also for a sweep
+/// that falls, passes 0 A and turns negative.
+#[test]
+fn a_dense_table_needs_few_newton_steps() {
+    let ring = ring(8e-7);
+    let mu_r = [(MaterialId(0), 1.0)];
+    let bh = [(MaterialId(1), curve())];
+    let coils = coils(ring.turns);
+    let p = NonlinearMagnetostaticProblem {
+        linear: MagnetostaticProblem {
+            mesh: &ring.mesh,
+            mu_r: &mu_r,
+            coils: &coils,
+            dirichlet: &[RegionId(3)],
+        },
+        bh: &bh,
+    };
+    let o = NewtonOptions::default();
+    let up: Vec<f64> = (1..=12).map(f64::from).collect();
+    let down = [8.0, 4.0, 0.0, -4.0, -8.0];
+    let table = inductance_curve(&p, 0, &up, &o).unwrap();
+    assert!(table.newton_iterations <= 48, "{}", table.newton_iterations);
+    let falling = inductance_curve(&p, 0, &down, &o).unwrap();
+    for q in table.points.iter().step_by(4).chain(&falling.points) {
+        let single = solve_nonlinear(&p, &[q.current_a], &o).unwrap();
+        let want = single.flux_linkage_wb_per_m[0];
+        assert!((q.flux_linkage_wb_per_m - want).abs() <= 1e-8 * want.abs());
+    }
+}
+
 /// Issue #194 acceptance 3: a voltage step V on the saturating gapped ring (stranded winding,
 /// no resistance, no eddy currents) through the F5 field-circuit device with the coupled
 /// Newton loop. Checks:

@@ -4,6 +4,14 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.3] - unreleased
+
+### Changed
+
+- `inductance_curve` starts each point from the tangent dA/dI of the previous one: about half the Newton steps and 1.5
+  times faster for a table of 12 currents into saturation. The results stay the same.
+- Pin jouleon-core 4.0.0.
+
 ## [3.2.2] - 2026-12-29
 
 ### Changed
