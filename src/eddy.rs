@@ -373,7 +373,7 @@ fn solve_tracked_with(
     let zeros = vec![0.0; nf];
     let pre = match preconditioner {
         Some(kind) => ComplexPrecond::new(&a_mat, kind)?,
-        None => tracker.part(0, 2, |t| {
+        None => tracker.part(0, nc + 1, |t| {
             t.report(0.0, 0)?;
             ComplexPrecond::automatic(&a_mat, &mut None, t)
         })?,
@@ -382,7 +382,7 @@ fn solve_tracked_with(
     let mut iterations = 0;
     for (k, load) in loads.iter().enumerate() {
         let b: Vec<f64> = free.iter().map(|&v| load[v]).collect();
-        let s = tracker.part(k, nc, |t| {
+        let s = tracker.part(k + 1, nc + 1, |t| {
             t.report(0.0, 0)?;
             cocg_tracked(&a_mat, &b, &zeros, &options, &pre, t)
         })?;
