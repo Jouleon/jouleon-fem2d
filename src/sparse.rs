@@ -31,7 +31,7 @@ use std::sync::Arc;
 use jouleon_core::{Error, Result};
 use num_complex::Complex64;
 
-use crate::direct::{Analysis, Factor};
+use crate::direct::{Analysis, Factor, MAX_FACTOR_BYTES};
 use crate::observe::{residual_fraction, unobserved, Observer, Tracker};
 
 /// Compressed rows (row starts, columns, values) of an `n`×`n` matrix from (row, column, value)
@@ -456,8 +456,18 @@ impl RealPrecond {
         cache: &mut Option<Arc<Analysis>>,
         tracker: &mut Tracker<'_>,
     ) -> Result<Self> {
+        Self::automatic_within(MAX_FACTOR_BYTES, a, cache, tracker)
+    }
+
+    /// [`RealPrecond::automatic`] with the memory limit `limit` in bytes.
+    fn automatic_within(
+        limit: usize,
+        a: &CsrMatrix,
+        cache: &mut Option<Arc<Analysis>>,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
         let analysis = Analysis::cached(cache, &a.row_ptr, &a.cols);
-        if let Some(analysis) = analysis.filter(|x| x.fits::<f64>()) {
+        if let Some(analysis) = analysis.filter(|x| x.bytes::<f64>() <= limit) {
             let mut report = |done, call| tracker.report(FACTOR_SHARE * done, call);
             if let Some(f) = Factor::new(&analysis, |k| a.vals[k], &mut report)? {
                 return Ok(Self::Direct(f));
@@ -848,8 +858,18 @@ impl ComplexPrecond {
         cache: &mut Option<Arc<Analysis>>,
         tracker: &mut Tracker<'_>,
     ) -> Result<Self> {
+        Self::automatic_within(MAX_FACTOR_BYTES, a, cache, tracker)
+    }
+
+    /// [`ComplexPrecond::automatic`] with the memory limit `limit` in bytes.
+    fn automatic_within(
+        limit: usize,
+        a: &ComplexCsrMatrix,
+        cache: &mut Option<Arc<Analysis>>,
+        tracker: &mut Tracker<'_>,
+    ) -> Result<Self> {
         let analysis = Analysis::cached(cache, &a.row_ptr, &a.cols);
-        if let Some(analysis) = analysis.filter(|x| x.fits::<Complex64>()) {
+        if let Some(analysis) = analysis.filter(|x| x.bytes::<Complex64>() <= limit) {
             let mut report = |done, call| tracker.report(FACTOR_SHARE * done, call);
             let value = |k: usize| Complex64::new(a.re[k], a.im[k]);
             if let Some(f) = Factor::new(&analysis, value, &mut report)? {

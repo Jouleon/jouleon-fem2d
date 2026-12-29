@@ -720,7 +720,9 @@ pub fn rac_sweep_observed(
 
 /// [`rac_sweep`] with the solves left to the caller, who may run them side by side: `solve_all`
 /// gets the frequencies to solve in Hz (0 first, then the positive ones of `freqs` in their order) and
-/// returns the result of [`EddyCurrentModel::solve`] for each of them in the same order.
+/// returns the result of [`EddyCurrentModel::solve`] for each of them in the same order. Every solve
+/// has its own factorisation, up to 256 MB (48 MB on Android and wasm32); the caller limits the number
+/// at the same time.
 ///
 /// Errors: those of [`rac_sweep`] for `freqs`; [`Error::InvalidParameter`] when `solve_all` returns
 /// another number of results; the errors of `solve_all`.

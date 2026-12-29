@@ -54,13 +54,14 @@ const LEAF_SIZE: usize = 8;
 /// Columns eliminated together in the dense kernel (count).
 const BLOCK: usize = 32;
 
-/// Memory limit of one factor in bytes. Above it the caller stays with the iterative solver.
-/// A factor needs about 50 entries per unknown at 200 000 unknowns (80 MB real, 160 MB complex),
-/// slowly growing with the mesh.
+/// Memory limit of the values of one factorisation in bytes: the factor and the largest working
+/// storage at the same time. Above it the caller stays with the iterative solver. A mesh with
+/// 200 000 unknowns needs about 60 entries per unknown (100 MB real, 200 MB complex), slowly
+/// growing with the mesh.
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub(crate) const MAX_FACTOR_BYTES: usize = 256 << 20;
-/// Memory limit of one factor in bytes; less than on the desktop, as phones and the browser give
-/// an application less memory (about 120 000 real unknowns).
+/// Memory limit of the values of one factorisation in bytes; less than on the desktop, as phones and the
+/// browser give an application less memory (about 100 000 real unknowns).
 #[cfg(any(target_os = "android", target_family = "wasm"))]
 pub(crate) const MAX_FACTOR_BYTES: usize = 48 << 20;
 
@@ -110,13 +111,17 @@ pub(crate) struct Analysis {
     borders: Vec<usize>,
     /// Stored entries of the factor (count).
     entries: usize,
+    /// Entries of the largest front (count).
+    front_entries: usize,
+    /// Largest number of entries of the Schur complements that wait for their parents (count).
+    stack_entries: usize,
     /// Multiply-add operations of the factorisation (count).
     work: f64,
 }
 
 impl Analysis {
     /// Analyses the pattern (`row_ptr`, `cols`) in CSR form with ascending columns per row;
-    /// `None` when it is not symmetric.
+    /// `None` when it is not symmetric or the factorisation is beyond the address space.
     pub(crate) fn new(row_ptr: &[usize], cols: &[usize]) -> Option<Self> {
         if !is_symmetric(row_ptr, cols) {
             return None;
@@ -160,6 +165,7 @@ impl Analysis {
         let mut open: Vec<usize> = Vec::new();
         let mut mark = vec![NONE; n];
         let (mut entries, mut work) = (0_usize, 0.0);
+        let (mut front_entries, mut stack, mut stack_entries) = (0, 0_usize, 0);
         for f in 0..fronts.len() {
             let (first, pivots, children) = (fronts[f].first, fronts[f].pivots, fronts[f].children);
             let end = first + pivots;
@@ -171,6 +177,7 @@ impl Analysis {
                 }
             };
             for c in open.split_off(open.len() - children) {
+                stack -= square(fronts[c].border.len());
                 for k in fronts[c].border.clone() {
                     add(borders[k], &mut borders);
                 }
@@ -185,7 +192,10 @@ impl Analysis {
             front.border = start..borders.len();
             front.offset = entries;
             let size = front.size();
-            entries = entries.saturating_add(size * pivots);
+            entries = entries.saturating_add(size.saturating_mul(pivots));
+            front_entries = front_entries.max(square(size));
+            stack = stack.checked_add(square(front.border.len()))?;
+            stack_entries = stack_entries.max(stack);
             work += front.work();
             open.push(f);
         }
@@ -197,6 +207,8 @@ impl Analysis {
             fronts,
             borders,
             entries,
+            front_entries,
+            stack_entries,
             work,
         })
     }
@@ -216,10 +228,19 @@ impl Analysis {
         cache.clone()
     }
 
-    /// Whether a factor with values of type `T` stays below [`MAX_FACTOR_BYTES`].
-    pub(crate) fn fits<T>(&self) -> bool {
-        self.entries.saturating_mul(std::mem::size_of::<T>()) <= MAX_FACTOR_BYTES
+    /// Memory of a factorisation with values of type `T` in bytes: the factor, the largest front
+    /// and the waiting Schur complements.
+    pub(crate) fn bytes<T>(&self) -> usize {
+        self.entries
+            .saturating_add(self.front_entries)
+            .saturating_add(self.stack_entries)
+            .saturating_mul(std::mem::size_of::<T>())
     }
+}
+
+/// n², at most `usize::MAX` (32-bit targets).
+fn square(n: usize) -> usize {
+    n.saturating_mul(n)
 }
 
 /// Whether every stored place (i, j) has its counterpart (j, i). Walking through the rows in
@@ -538,10 +559,10 @@ impl<T: Scalar> Factor<T> {
         let a = &**analysis;
         let largest = a.fronts.iter().map(Front::size).max().unwrap_or(0);
         let mut values = vec![T::ZERO; a.entries];
-        let mut dense: Vec<T> = Vec::new();
+        let mut dense: Vec<T> = Vec::with_capacity(a.front_entries);
         // Schur complements (lower triangle, column-major, square storage) of the finished
         // subtrees, the latest one on top, and the fronts they belong to.
-        let mut schur: Vec<T> = Vec::new();
+        let mut schur: Vec<T> = Vec::with_capacity(a.stack_entries);
         let mut open: Vec<usize> = Vec::new();
         // Place in the current front of the positions of its pivots and border.
         let mut local = vec![0; a.order.len()];
@@ -1000,14 +1021,17 @@ mod tests {
     }
 
     #[test]
-    fn memory_limit() {
+    fn memory_of_a_factorisation() {
         let a = from_edges(400, &grid20(), 1.0);
         let mut s = Analysis::new(&a.row_ptr, &a.cols).unwrap();
-        assert!(s.fits::<f64>());
-        s.entries = MAX_FACTOR_BYTES / 8;
-        assert!(s.fits::<f64>() && !s.fits::<Complex64>());
+        assert!(s.bytes::<f64>() < MAX_FACTOR_BYTES);
+        assert_eq!(s.bytes::<Complex64>(), 2 * s.bytes::<f64>());
+        // Working storage: at least the largest front, at most the sum of all.
+        let sizes = s.fronts.iter().map(|f| f.size() * f.size());
+        assert_eq!(s.front_entries, sizes.clone().max().unwrap());
+        assert!(s.stack_entries > 0 && s.stack_entries < sizes.sum());
         s.entries = usize::MAX;
-        assert!(!s.fits::<f64>());
+        assert_eq!(s.bytes::<f64>(), usize::MAX);
     }
 
     proptest! {
@@ -1047,9 +1071,10 @@ mod tests {
             let factorised = start.elapsed();
             f.apply(&mut vec![1.0; n]);
             println!(
-                "n {n}: {:.1} entries per unknown, {:.2e} operations, largest front {}, analysis \
+                "n {n}: {:.1} entries per unknown ({:.1} with the working storage), {:.2e} operations, largest front {}, analysis \
                  {analysed:.1?}, factorisation {:.1?}, solution {:.1?}",
                 s.entries as f64 / n as f64,
+                s.bytes::<f64>() as f64 / (8 * n) as f64,
                 s.work,
                 f.largest,
                 factorised - analysed,
