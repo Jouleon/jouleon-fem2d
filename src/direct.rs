@@ -7,16 +7,16 @@
 //!
 //! **Use.** The factor is a preconditioner of the conjugate-gradient solvers of
 //! [`crate::sparse`] (`RealPrecond::Direct`, `ComplexPrecond::Direct`). With the complete factor
-//! CG stops after one iteration, two on badly conditioned systems. So every solution still has to pass the residual test of
-//! the iterative solver, rounding errors of the factorisation are corrected by it, and the
-//! incomplete factorisation IC(0) remains the way back when the complete one does not fit the
+//! CG usually stops after one iteration, after two or three on badly conditioned systems. So every
+//! solution still has to pass the residual test of the iterative solver, rounding errors of the
+//! factorisation are corrected by it, and the incomplete factorisation IC(0) remains the way back when the complete one does not fit the
 //! memory limit ([`MAX_FACTOR_BYTES`]) or meets a bad pivot.
 //!
 //! **Ordering.** The graph of the matrix is cut by a small vertex separator into two halves
 //! without a common edge, each half again, down to [`LEAF_SIZE`] unknowns (nested dissection).
 //! The separator starts as one level of a breadth-first search from a pseudo-peripheral vertex
-//! and is then made smaller by moving single vertices (Fiduccia–Mattheyses passes on the vertex
-//! separator). Unknowns are eliminated halves first, separator last. For a 2D mesh with n
+//! and is then made smaller by moving single vertices, in the manner of Fiduccia and Mattheyses
+//! but on the vertex separator (Ashcraft, Liu). Unknowns are eliminated halves first, separator last. For a 2D mesh with n
 //! unknowns the factor has O(n·log n) entries and costs O(n^1.5) operations.
 //!
 //! **Factorisation.** Every separator and every leaf is one dense *front*: its pivots and the
@@ -25,8 +25,9 @@
 //! its children; its pivots are eliminated by a dense blocked L·D·Lᵀ kernel and the Schur
 //! complement of the border goes to the parent. There is no pivoting: it is not needed for
 //! positive definite matrices, and for complex symmetric matrices with a positive definite real
-//! and a positive semidefinite imaginary part the element growth is bounded by a small constant
-//! (George, Ikramov, Kucherov).
+//! and imaginary part the element growth is bounded by a small constant (George, Ikramov,
+//! Kucherov). The bound does not depend on the size of the imaginary part, so it also holds in the limit of a
+//! semidefinite one, as jω·M_σ is where the conductivity is 0.
 //!
 //! The code was written for Jouleon from the publications below, not from an existing solver.
 //!
@@ -35,7 +36,9 @@
 //! for irregular finite element problems", SIAM J. Numer. Anal. 15 (1978) 1053–1069; A. George,
 //! J. W. H. Liu, "An implementation of a pseudoperipheral node finder", ACM Trans. Math. Softw. 5
 //! (1979) 284–295; C. M. Fiduccia, R. M. Mattheyses, "A linear-time heuristic for improving
-//! network partitions", 19th Design Automation Conf. (1982) 175–181; I. S. Duff, J. K. Reid,
+//! network partitions", 19th Design Automation Conf. (1982) 175–181; C. Ashcraft, J. W. H. Liu,
+//! "Applications of the Dulmage–Mendelsohn decomposition and network flow to graph bisection improvement",
+//! SIAM J. Matrix Anal. Appl. 19 (1998) 325–354; I. S. Duff, J. K. Reid,
 //! "The multifrontal solution of indefinite sparse symmetric linear equations", ACM Trans. Math.
 //! Softw. 9 (1983) 302–325; J. W. H. Liu, "The multifrontal method for sparse matrix solution:
 //! theory and practice", SIAM Rev. 34 (1992) 82–109; A. George, Kh. D. Ikramov, A. B. Kucherov,

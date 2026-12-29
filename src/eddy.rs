@@ -19,8 +19,8 @@
 //! **Discretisation.** P1 elements, consistent mass matrix. With K the stiffness matrix of
 //! ν, M_σ the σ-weighted mass matrix and c_k the load vector of conductor k
 //! (c_k,v = ∫_{S_k} σ·λ_v dA), the system is (K + jω·M_σ)·A = Σ_k c_k·u_k. It is solved by a
-//! Schur complement on the conductor unknowns: X_k = (K + jω·M_σ)⁻¹·c_k (COCG,
-//! [`crate::sparse::solve_cocg`]), then the small dense system
+//! Schur complement on the conductor unknowns: X_k = (K + jω·M_σ)⁻¹·c_k (complete
+//! factorisation with COCG as residual test and fallback, [`crate::sparse`]), then the small dense system
 //! Σ_k (G_i·δ_ik − jω·c_iᵀ·X_k)·u_k = I_i with G_i = ∫σ dA over conductor i, and
 //! A = Σ_k X_k·u_k.
 //!
@@ -172,8 +172,8 @@ pub fn solve_eddy_current(problem: &EddyCurrentProblem<'_>) -> Result<EddyCurren
     unobserved(1, |t| solve_eddy_current_tracked(problem, t))
 }
 
-/// [`solve_eddy_current`] with a progress observer ([`crate::observe`]), called inside every
-/// COCG solve (one per conductor); [`crate::observe::Control::Stop`] ends the solve with
+/// [`solve_eddy_current`] with a progress observer ([`crate::observe`]), called during
+/// the factorisation and inside every solve (one per conductor); [`crate::observe::Control::Stop`] ends the solve with
 /// [`Error::Cancelled`].
 ///
 /// Errors: those of [`solve_eddy_current`], plus [`Error::Cancelled`].

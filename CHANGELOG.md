@@ -15,9 +15,10 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 - All field solves use an own direct solver (nested dissection, multifrontal LDLᵀ, real and complex) instead of
   conjugate gradients. A factorisation serves all conductors, coils and time steps with the same matrix.
   Transient eddy currents are about 10 times faster, saturated magnetics 9 times, foil windings 15 to 30
-  times; fine foil meshes that ended with "no convergence" now have a result. The results agree within
-  1e-8. Above 256 MB for the factors (48 MB on Android and in the browser) the
-  solvers use conjugate gradients with IC(0) as before.
+  times. The results agree within 1e-8. Above 256 MB for a factorisation (48 MB on Android and in the
+  browser) the solvers use conjugate gradients with IC(0) as before.
+- Every solve checks the true residual at the end. A singular model, such as a heated body without cooling, is an
+  error at every mesh size; at some sizes it gave a temperature of 1e12 °C.
 - `SolveProgress::iteration` counts the reports of a factorisation, or the iterations of an iterative solve.
 
 ## [3.1.3] - 2026-12-28

@@ -19,7 +19,7 @@
 //! - [`magnetostatics`]: F2 planar with current-driven (solid or stranded) conductors,
 //!   inductance matrix by flux linkage, DC resistance (P5-FEM-03).
 //! - [`eddy`]: F3 time-harmonic eddy currents with current-driven solid conductors, R_ac(f),
-//!   L(f), complex COCG solve (P5-FEM-04).
+//!   L(f), complex symmetric solve (P5-FEM-04).
 //! - [`current_flow`]: F1 planar stationary current flow, resistance between two electrodes
 //!   (P5-FEM-07).
 //! - [`templates`]: parametric models (coax, concentric shells, parallel plate, coax loop,
