@@ -4,6 +4,12 @@ All notable changes to `jouleon-fem2d` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.6] - 2026-12-31
+
+### Changed
+
+- Pin jouleon-core 5.1.0.
+
 ## [3.2.5] - 2026-12-30
 
 ### Changed
